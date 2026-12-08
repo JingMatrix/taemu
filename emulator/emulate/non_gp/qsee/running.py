@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, List
 
 import pwn
 from qiling import Qiling
-from qiling.extensions.afl import ql_afl_fuzz_custom
 import unicorn
 from emulate.gp.utils.err import *
 from emulate.gp.utils.param import *
@@ -535,6 +534,9 @@ def start_qsee_fuzz(
 
     try:
         def afl_hook(ql: Qiling):
+            # Imported only when a campaign starts, so that a replay needs no
+            # AFL++ build (see start_qsee_fuzz_replay above).
+            from qiling.extensions.afl import ql_afl_fuzz_custom
             log_regs(ql, "[AFL hook pre-run]")
             ql_afl_fuzz_custom(
                 ql,

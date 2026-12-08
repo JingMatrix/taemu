@@ -24,4 +24,5 @@ if [ ! "$found_one" ]; then
     echo "File $v1a or $v1b not found" && exit 1
 fi
 
-cd "$DIR" && python3 -m emulate $@ "rootfs/$(basename "$v0")" 
+. "$DIR/env.sh"
+python3 -m emulate $@ "rootfs/$(basename "$v0")" 

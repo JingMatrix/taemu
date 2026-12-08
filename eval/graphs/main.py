@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 from loguru import logger
 from common import list_tas, FuzzMode
 from collect_cov import collect_cov_denominator
@@ -16,12 +17,45 @@ import matplotlib.pyplot as plt
 from typing import Optional
 import sys
 
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import taemu_env
+
+KINIBI_HARNESSES = {"0801_fuzz", "abcd_fuzz", "df1e_fuzz"}
+
+
+def _with_kinibi(fuzzing_info_list):
+    """Add the Kinibi view of the TAs that are emulated with Beanpod.
+
+    The Kinibi TAs have no runtime of their own here: they are fuzzed through
+    beanpod/harness/{0801,abcd,df1e}_fuzz. Table I counts them for Kinibi *and*
+    Beanpod, so the per-TEE graph gets a Kinibi panel built from the same
+    coverage instead of dropping the TEE entirely (it used to appear only when
+    the pipeline was called with --tees kinibi).
+    """
+    import copy as _copy
+    import dataclasses as _dc
+
+    extra = []
+    for fi in fuzzing_info_list:
+        raw = fi.raw_fuzzing_info
+        name = os.path.basename(raw.harness_path or "")
+        for prefix in ("ae_e1_", "ae_e2_", "ae_e3_"):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+        if raw.tee == "beanpod" and name in KINIBI_HARNESSES:
+            twin = _copy.copy(fi)
+            twin.raw_fuzzing_info = _dc.replace(
+                raw, tee="kinibi", id=raw.id.replace("beanpod_", "kinibi_", 1))
+            extra.append(twin)
+    return list(fuzzing_info_list) + extra
+
+
 logger.add("graphs.log", rotation="100 MB", retention="10 days")
 
 
 def main(
     fuzz_mode: FuzzMode = FuzzMode.ALL,
-    path: str = "/root/TA_GP_emulator",
+    path: str = None,
     tees: list[str] = None,
     tas: list[str] = None,
     regen_coverage: bool = False,
@@ -30,7 +64,14 @@ def main(
     save_plots: bool = True,
     grouping_field_name: Optional[str] = None,
     show_rate: bool = False,
+    max_timestamps: int = 86400,
+    out_dir: str = None,
 ):
+    path = path or taemu_env.repo_root()
+    # Where the figures and their raw data go. Defaults to this directory, so a
+    # standalone run behaves as before; the artifact evaluation points it at
+    # ae/results/... so that a run does not overwrite the paper's own figures.
+    out_dir = out_dir or os.path.join(path, "eval/graphs")
     all_tas: set[str] = list_tas(path)
     tees = tees or ["mitee", "teegris", "beanpod", "t6", "qsee"]
     if tees == ["kinibi"]:
@@ -59,6 +100,8 @@ def main(
             _i = future_to_idx[fut]
             ## TODO: add a TRY-EXCEPT block here
             raw_covs, raw_fuzzing_infos = fut.result()
+            if raw_covs is None:
+                continue
             for raw_fuzzing_info in raw_fuzzing_infos:
                 fuzzing_info_list.append(
                     FuzzingInfo(raw_fuzzing_info, raw_covs, None, {})
@@ -73,17 +116,24 @@ def main(
     ## generate coverage files based on queue
     if regen_coverage:
         logger.info(f"[+] Generating coverage files for each TA")
-        num_containers = 30
+        # Scale with the machine (ae/config.env sizes AE_JOBS by cores and RAM)
+        num_containers = int(os.environ.get("AE_JOBS") or 30)
         ### spawn docker pools
-        with DockerPool(
-            image_name="ta_emu",
+        # On the host (AE_BACKEND=host) the replays run as local processes and
+        # need no container pool.
+        pool = contextlib.nullcontext() if taemu_env.host_backend() else DockerPool(
+            image_name=taemu_env.image(),
             num_containers=num_containers,
-            param_str=f"--network host -v {path}:/srv -w /srv/emulator -v /dev/shm:/dev/shm --ipc=host --shm-size=5g ",
-        ):
+            # TAEMU_DISABLE_REDIS: replaying seeds for coverage must not record
+            # new suspicious inputs, otherwise collecting the data changes it.
+            param_str=f"--network host -v {path}:/srv -w /srv/emulator -v /dev/shm:/dev/shm "
+                      f"--ipc=host --shm-size=5g -e TAEMU_DISABLE_REDIS=1 ",
+        )
+        with pool:
             time.sleep(1)
             gen_coverage_files(
                 [each.raw_fuzzing_info for each in fuzzing_info_list],
-                image_name="ta_emu",
+                image_name=taemu_env.image(),
                 num_containers=num_containers,
                 path=path,
                 # pre_clean=True,
@@ -102,20 +152,21 @@ def main(
     ## generate graphs for each ta
     if fuzz_mode == FuzzMode.ORG or fuzz_mode == FuzzMode.ALL:
         logger.info(f"[+] Generating org graph")
+        org_input = (_with_kinibi(fuzzing_info_list)
+                     if grouping_field_name == "tee" else fuzzing_info_list)
         org_graph = org_control_flow_graph(
-            fuzzing_info_list,
-            max_timestamps=86400,
+            org_input,
+            max_timestamps=max_timestamps,
             grouping_field_name=grouping_field_name,
             show_rate=show_rate,
             path=path,
+            out_dir=out_dir,
         )
         if org_graph:
             logger.info(f"[+] Finished generating org graph")
             if save_plots:
                 # Save the figure
-                output_path = os.path.join(
-                    path, "eval/graphs/org_control_flow_graph.png"
-                )
+                output_path = os.path.join(out_dir, "org_control_flow_graph.png")
                 os.makedirs(os.path.dirname(output_path), exist_ok=True)
                 org_graph.savefig(output_path, dpi=300, bbox_inches="tight")
                 logger.info(f"[+] Saved org graph to {output_path}")
@@ -130,14 +181,13 @@ def main(
             show_rate=show_rate,
             bk_suspicious_inputs_cov_rdir=bk_suspicious_inputs_cov_rdir,
             path=path,
+            out_dir=out_dir,
         )
         if df_graph:
             logger.info(f"[+] Finished generating df graph")
             if save_plots:
                 # Save the figure
-                output_path = os.path.join(
-                    path, "eval/graphs/df_control_flow_graph.png"
-                )
+                output_path = os.path.join(out_dir, "df_control_flow_graph.png")
                 os.makedirs(os.path.dirname(output_path), exist_ok=True)
                 df_graph.savefig(output_path, dpi=300, bbox_inches="tight")
                 logger.info(f"[+] Saved df graph to {output_path}")
@@ -164,10 +214,16 @@ if __name__ == "__main__":
     parser.add_argument("--tees", nargs="+", default=None, help="Filter by TEEs")
     parser.add_argument("--tas", nargs="+", default=None, help="Filter by TAs")
     parser.add_argument("--regen_coverage", action="store_true", default=False)
-    parser.add_argument("--path", type=str, default="/root/TA_GP_emulator")
+    parser.add_argument("--path", type=str, default=taemu_env.repo_root())
     parser.add_argument("--ss_cov_rdir", type=str, default=None, required=True)
     parser.add_argument("--org_group_field", type=str, default=None, choices=["tee", None])
     parser.add_argument("--show_rate", action="store_true", default=False)
+    parser.add_argument("--out_dir", type=str, default=None,
+                        help="where to write the figures and their raw data "
+                             "(default: eval/graphs, i.e. in place)")
+    parser.add_argument("--max_timestamps", type=int, default=86400,
+                        help="length of the x-axis of the exploration graph in seconds "
+                             "(the paper's campaign ran for 86400 s per repetition)")
     
     args = parser.parse_args()
 
@@ -187,6 +243,8 @@ if __name__ == "__main__":
         bk_suspicious_inputs_cov_rdir=args.ss_cov_rdir,
         grouping_field_name=args.org_group_field,
         show_rate=args.show_rate,
+        max_timestamps=args.max_timestamps,
+        out_dir=args.out_dir,
         show_plots=False,
         save_plots=True,
     )

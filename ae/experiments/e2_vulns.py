@@ -19,6 +19,9 @@ experiment checks. Winning the race is probabilistic, so the PoC is run
 over and over until the TA crashes (--attempts N puts a cap on that).
 
   ./ae.sh e2_vulns                 # run the PoCs against the emulator
+  python3 ae/experiments/e2_vulns.py --host
+                                   # the same on this host, without docker,
+                                   # once emulator/setup.sh has been run
   ./ae.sh e2_vulns --replay        # instead replay the crashing input that
                                    # Fetch-Anchored Fuzzing found (needs the
                                    # campaign data, which is not in the repo)
@@ -30,8 +33,11 @@ import argparse
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -89,6 +95,137 @@ def build_poc(name, poc_rel):
                    timeout=300)
 
 
+class DockerBackend:
+    """One emulator container per attempt; the PoC is built and run inside it."""
+
+    # Each container has its own network and IPC namespace, so every
+    # vulnerability can race its TA at the same time.
+    parallel = True
+
+    def __init__(self, name):
+        self.name = name
+
+    def start(self, ta_rel):
+        return start_emulator(self.name, ta_rel)
+
+    def build(self, poc_rel):
+        return build_poc(self.name, poc_rel)
+
+    def run_poc(self):
+        return _docker(["exec", self.name, "timeout", "120", "/tmp/poc"], timeout=180)
+
+    def emulator_log(self):
+        return _docker(["logs", self.name], timeout=120)[1]
+
+    def stop(self):
+        _docker(["rm", "-f", self.name])
+
+    def close(self):
+        pass
+
+
+class HostBackend:
+    """The emulator and the PoC as processes on this host (emulator/setup.sh).
+
+    Both ends are fixed to port 1337 - the emulator binds it in
+    ta_mgr.start_interactive and the PoC's repro.h names it at compile time -
+    and System V shared memory is host-wide, so on the host the
+    vulnerabilities run one after another rather than side by side.
+    """
+
+    parallel = False
+
+    def __init__(self, name):
+        self.name = name
+        self.work = tempfile.mkdtemp(prefix=f"{name}_")
+        self.log_path = os.path.join(self.work, "emulator.log")
+        self.proc = None
+
+    def start(self, ta_rel):
+        if _port_taken(1337):
+            return False, "port 1337 is already in use on this host"
+        log = open(self.log_path, "w")
+        # A new session, so that stop() reaches the emulator's own children
+        # (the TA process and the recorder) and not only run.sh.
+        self.proc = subprocess.Popen(
+            ["bash", "./run.sh", os.path.join("..", ta_rel)],
+            cwd=os.path.join(ae.REPO_DIR, "emulator"),
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        log.close()
+        ae.track_group(self.proc.pid)
+        for _ in range(120):
+            time.sleep(1)
+            logs = self.emulator_log()
+            if "TA_CreateEntryPoint" in logs and "reach end" in logs:
+                return True, logs
+            if self.proc.poll() is not None:
+                return False, logs
+        return False, "emulator did not reach TA_CreateEntryPoint"
+
+    def build(self, poc_rel):
+        p = subprocess.run(
+            # -fpermissive keeps the diagnostics GCC 14 turned into errors
+            # (incompatible pointer types in repro.h) as the warnings the
+            # container's GCC 11 gives, so the PoC is built as it is there.
+            ["gcc", "-g3", "-O0", "-fpermissive", "-DEMULATE", "poc.c", "-o",
+             os.path.join(self.work, "poc"), "-lpthread"],
+            cwd=os.path.join(ae.REPO_DIR, poc_rel, "jni"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+
+    def run_poc(self):
+        try:
+            p = subprocess.run([os.path.join(self.work, "poc")],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=120)
+            return p.returncode, p.stdout.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or b"").decode("utf-8", "replace")
+            return 124, out + "\n[timeout after 120 s]"
+
+    def emulator_log(self):
+        try:
+            return open(self.log_path, errors="replace").read()
+        except FileNotFoundError:
+            return ""
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                self.proc.wait(timeout=30)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if self.proc:
+            ae.untrack_group(self.proc.pid)
+        self.proc = None
+        # Let the socket leave TIME_WAIT before the next attempt binds it.
+        for _ in range(30):
+            if not _port_taken(1337):
+                break
+            time.sleep(1)
+
+    def close(self):
+        # The PoC binary and the emulator log; run_one has copied the log out.
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def _port_taken(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", port))
+        except OSError:
+            return True
+    return False
+
+
+BACKEND = DockerBackend
+
+
 def run_one(entry, attempts, replay):
     if replay:
         return replay_crash(entry)
@@ -104,6 +241,15 @@ def run_one(entry, attempts, replay):
                     detail=f"no proof-of-concept sources in {poc_rel}")
 
     name = f"ae_poc_{entry['id']}"[:60]
+    backend = BACKEND(name)
+    try:
+        return _race(entry, attempts, backend, poc_rel, ta_rel, logdir)
+    finally:
+        backend.stop()
+        backend.close()
+
+
+def _race(entry, attempts, backend, poc_rel, ta_rel, logdir):
     budget = f"up to {attempts} attempts" if attempts else "until it crashes"
     ae.log(f"[{entry['id']}] {poc_rel} vs {os.path.basename(ta_rel)} ({budget})")
 
@@ -115,27 +261,29 @@ def run_one(entry, attempts, replay):
         # state from a previous run leak into the next one - a crash then would
         # not be attributable to the race. Restarting also mirrors what happens
         # on a phone, where each PoC run gets a fresh TA instance.
-        up, logs = start_emulator(name, ta_rel)
+        up, logs = backend.start(ta_rel)
         if not up:
             open(os.path.join(logdir, entry["id"] + "_emulator.log"), "w").write(logs)
-            _docker(["rm", "-f", name])
+            backend.stop()
             return dict(entry, status="error", reproduced=False, distilled=None,
                         indicators=[], attempts=used,
                         detail="the emulator did not start for this TA")
 
-        rc, out = build_poc(name, poc_rel)
+        rc, out = backend.build(poc_rel)
         if rc != 0:
             open(os.path.join(logdir, entry["id"] + "_build.log"), "w").write(out)
-            _docker(["rm", "-f", name])
+            backend.stop()
             return dict(entry, status="error", reproduced=False, distilled=None,
                         indicators=[], attempts=used, detail="the PoC did not compile")
 
-        rc, out = _docker(["exec", name, "timeout", "120", "/tmp/poc"], timeout=180)
+        rc, out = backend.run_poc()
         poc_out.append(f"--- attempt {used}\n{out}")
-        rc, emu_log = _docker(["logs", name], timeout=120)
-        _docker(["rm", "-f", name])
+        emu_log = backend.emulator_log()
+        backend.stop()
 
-        indicators = ae.classify_crash(emu_log)
+        # Only a fault inside the command counts: one raised after the TA
+        # returned is the emulator's, whichever way the race went.
+        indicators = ae.classify_ta_crash(emu_log)
         if indicators:
             break
         if attempts and used >= attempts:
@@ -209,7 +357,18 @@ def main():
     ap.add_argument("--replay", action="store_true",
                     help="replay the crashing input of the campaign instead of "
                          "racing the TA with the PoC")
+    ap.add_argument("--host", action="store_true",
+                    help="run the emulator and the PoCs as processes on this host "
+                         "(after emulator/setup.sh) instead of in docker")
     args = ap.parse_args()
+
+    global BACKEND
+    if args.host or ae.host_backend():
+        if args.replay:
+            # The replay goes through ae.docker_run, which follows AE_BACKEND.
+            os.environ["AE_BACKEND"] = "host"
+        else:
+            BACKEND = HostBackend
 
     if not os.path.exists(VULNS):
         ae.fail(f"missing {VULNS}")
@@ -223,7 +382,9 @@ def main():
 
     # One emulator container per vulnerability, so they can run concurrently.
     results = [r for r in ae.parallel(lambda e: run_one(e, args.attempts, args.replay),
-                                      entries, workers=min(ae.jobs(), len(entries))) if r]
+                                      entries,
+                                      workers=min(ae.jobs(), len(entries))
+                                      if BACKEND.parallel else 1) if r]
     order = {e["id"]: i for i, e in enumerate(entries)}
     results.sort(key=lambda r: order[r["id"]])
 

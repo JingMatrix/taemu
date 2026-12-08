@@ -1,12 +1,28 @@
-from common import list_tas
+import glob
 import os
 import shutil
 import subprocess
-from common import parse_drcov
 
-test_path = "/root/TA_GP_emulator"
+import pytest
+
+from common import list_tas, parse_drcov
+
+# The repository the harnesses live in: TAEMU_ROOT when the evaluation sets it,
+# otherwise the checkout this file belongs to.
+test_path = os.environ.get(
+    "TAEMU_ROOT",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")),
+)
 
 
+def _harness_covs():
+    return sorted(glob.glob(os.path.join(test_path, "*", "harness", "*", "out", "cov", "*.cov")))
+
+
+@pytest.mark.skipif(
+    os.environ.get("TAEMU_TEST_CLEAN_COV") != "1",
+    reason="deletes every harness's coverage; set TAEMU_TEST_CLEAN_COV=1 to run it",
+)
 def test_clean_cov():
     all_tas: set[str] = list_tas(test_path)
     for ta in all_tas:
@@ -23,8 +39,7 @@ def test_clean_cov():
                     shutil.rmtree(df_cov_file)
 
     result = subprocess.run(
-        f'find {test_path} -path "*/harness/*/out/cov" -type d',
-        shell=True,
+        ["find", test_path, "-path", "*/harness/*/out/cov", "-type", "d"],
         capture_output=True,
         text=True,
     )
@@ -34,6 +49,7 @@ def test_clean_cov():
 
 def test_get_foo_only_queue():
     all_tas: set[str] = list_tas(test_path)
+    assert all_tas, f"no harness TA under {test_path}"
     all_foo_only_ta_dirs = []
     for ta in all_tas:
         ta_dir_name = os.path.dirname(ta)
@@ -41,7 +57,6 @@ def test_get_foo_only_queue():
         foo_only_flag = True
         if os.path.exists(queue_dir):
             for file in os.listdir(queue_dir):
-                # print(file)
                 if "foo" not in file and ".state" != file:
                     foo_only_flag = False
                     break
@@ -51,11 +66,13 @@ def test_get_foo_only_queue():
 
 
 def test_parse_cov():
-
-    cov_path = "/root/TA_GP_emulator/qsee/harness/3d08_fuzz/out/cov/id:000005,src:000004,time:1789,execs:153,op:havoc,rep:2,+cov.cov"
-    tee = "qsee"
-    ta = "/srv/emulator/rootfs/3D08821C-33A6-11E6-A1FA-089E01C83AA2.ta"
+    covs = _harness_covs()
+    if not covs:
+        pytest.skip("no coverage file yet: replay a harness's queue (replay.sh) first")
+    cov_path = covs[0]
+    tee = os.path.relpath(cov_path, test_path).split(os.sep)[0]
+    ta = "ta"
 
     bbs = parse_drcov(tee, ta, cov_path)
-    print([str(bb) for bb in bbs])
-    print(len(bbs))
+    assert bbs, f"no basic block of the TA in {cov_path}"
+    assert all(bb.size > 0 for bb in bbs)

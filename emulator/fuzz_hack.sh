@@ -15,14 +15,13 @@ if [ -z "$1" ]; then
 fi
 
 
-if [ ! -f /.dockerenv ]; then
-    echo "Not running inside emulator Docker. Execute ./run-docker.sh first."
-    exit 1
+# Inside the container every python3 is a stale emulator; on the host it
+# could be anything the user runs, so leave them alone there.
+if [ -f /.dockerenv ]; then
+    pkill python3
 fi
 
-pkill python3
-
-cd /srv/emulator
+. "$(dirname "$0")/env.sh"
 
 OPTS=$(getopt -o l: --long log_file: -n 'fuzz.sh' -- "$@")
 eval set -- "$OPTS"

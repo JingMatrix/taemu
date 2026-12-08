@@ -23,7 +23,16 @@ warn() { mkdir -p "$RESULTS_DIR"; echo "$*" >> "$RESULTS_DIR/notes.log"; }
 # ae_have_image -- does the emulator image exist?
 ae_have_image() { docker image inspect "$AE_IMAGE" >/dev/null 2>&1; }
 
+# AE_BACKEND=host runs every experiment on this host, in the environment
+# emulator/setup.sh --with-afl --with-ae builds, instead of in containers.
+ae_host() { [ "${AE_BACKEND:-docker}" = host ]; }
+
 ae_require_image() {
+    if ae_host; then
+        [ -x "$REPO_DIR/emulator/.venv/bin/python3" ] && [ -x "$REPO_DIR/emulator/.afl/bin/afl-fuzz" ] \
+            || die "no host environment - run AE_BACKEND=host ./ae.sh setup first"
+        return 0
+    fi
     ae_have_image || die "docker image '$AE_IMAGE' is missing - run ./ae.sh setup first"
 }
 
@@ -128,9 +137,29 @@ ae_redis_run() {
     return 0
 }
 
+# On the host the server runs as this user, with nothing persisted: the
+# recorder streams through it and keeps nothing there worth saving.
+ae_redis_host_run() {
+    local server
+    server=$(command -v redis-server || command -v valkey-server) \
+        || die "redis is not running and neither redis-server nor valkey-server is installed"
+    mkdir -p "$RESULTS_DIR"
+    "$server" --port "$AE_REDIS_PORT" --bind 127.0.0.1 --save "" --appendonly no \
+        --daemonize yes --pidfile "$RESULTS_DIR/redis.pid" \
+        --logfile "$RESULTS_DIR/redis.log" >/dev/null
+}
+
 ae_require_redis() {
     ae_redis_up && return 0
     log "starting redis ..."
+    if ae_host; then
+        ae_redis_host_run
+        for _ in $(seq 20); do
+            ae_redis_up && { ok "redis is up"; return 0; }
+            sleep 1
+        done
+        die "redis did not come up on $AE_REDIS_HOST:$AE_REDIS_PORT (see $RESULTS_DIR/redis.log)"
+    fi
     local out
     # Only the "redis" service: redis-commander is a browser UI no experiment
     # uses, and a failure to pull it must not stop the evaluation.
@@ -161,6 +190,7 @@ ae_require_redis() {
 # containers live in Desktop's utility VM and share its network namespace, not
 # this one. Verify it now, in setup, rather than an hour into an experiment.
 ae_check_redis_from_container() {
+    ae_host && return 0
     ae_have_image || return 0
     docker run --rm --network host "$AE_IMAGE" \
         bash -c "exec 3<>/dev/tcp/$AE_REDIS_HOST/$AE_REDIS_PORT" >/dev/null 2>&1 \

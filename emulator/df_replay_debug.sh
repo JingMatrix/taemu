@@ -14,13 +14,8 @@ if [ -z "$1" ]; then
 fi
 
 
-if [ ! -f /.dockerenv ]; then
-    echo "Not running inside emulator Docker. Execute ./run-docker.sh first."
-    exit 1 
-fi
 
-
-cd /srv/emulator
+. "$(dirname "$0")/env.sh"
 
 harness_path=`realpath $1`
 df_seed_path=`realpath $2`

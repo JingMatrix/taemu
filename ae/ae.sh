@@ -80,6 +80,10 @@ build_images() {
 # mounted at its *host* path so that the emulator containers started from
 # within can use the same path in their own bind mounts.
 run_in_controller() {
+    if ae_host; then
+        run_on_host "$@"
+        return
+    fi
     # -t only when we actually have a terminal, so the driver also works from
     # scripts, CI and `nohup ./ae.sh all &`.
     local tty=()
@@ -118,8 +122,33 @@ run_in_controller() {
             done; exit \$rc"
 }
 
+# AE_BACKEND=host: the controller is this shell. The experiments get the same
+# environment the controller container passes them, with emulator/.venv's
+# python3 (setup.sh --with-ae puts the plotting stack there); each emulator
+# run then goes through emulator/env.sh (aelib.docker_run).
+run_on_host() {
+    (
+        unset PYTHONHOME
+        export VIRTUAL_ENV="$REPO_DIR/emulator/.venv"
+        export PATH="$VIRTUAL_ENV/bin:$PATH"
+        export PYTHONPATH="$REPO_DIR/ae/lib:$REPO_DIR/eval"
+        export TAEMU_ROOT="$REPO_DIR" AE_BACKEND=host AE_IMAGE AE_JOBS
+        export AE_SCALE="${AE_SCALE:-ae}" AE_EXPLORE_TIME AE_EXPLORE_REPS AE_FAF_TIME
+        export AE_FAF_MAX_SNAPSHOTS AE_DEDUP_LIMIT AE_SUBSET
+        export AE_REDIS_HOST AE_REDIS_PORT REDIS_HOST="$AE_REDIS_HOST" REDIS_PORT="$AE_REDIS_PORT"
+        export TAEMU_KEEP_REDIS=1 MPLBACKEND=Agg PYTHONUNBUFFERED=1
+        cd "$REPO_DIR" && bash -c "$*"
+    )
+}
+
 cmd_setup() {
     ae_banner "Setup"
+    if ae_host; then
+        "$REPO_DIR/emulator/setup.sh" --with-afl --with-ae || die "emulator/setup.sh failed"
+        ae_require_redis
+        ok "ready - AE_BACKEND=host ./ae.sh list shows the experiments"
+        return
+    fi
     command -v docker >/dev/null || die "docker is required"
     build_images
     ae_require_redis
@@ -164,6 +193,12 @@ main() {
             # None of this is shipped with the artifact: a fresh checkout has
             # none of these directories and every one of them is recreated by
             # ./ae.sh all. Nothing that is part of the artifact is touched.
+            # A host redis ae.sh started keeps its pidfile and log in
+            # results/; stop it before they go.
+            if ae_host && [ -f "$RESULTS_DIR/redis.pid" ]; then
+                log "stopping the redis server ae.sh started ..."
+                kill "$(cat "$RESULTS_DIR/redis.pid")" 2>/dev/null || true
+            fi
             log "removing ae/results and the ae_* working harnesses ..."
             run_in_controller "rm -rf '$AE_DIR/results' '$REPO_DIR'/*/harness/ae_e*_*"
             log "removing the fuzzing state of every harness ..."
@@ -204,7 +239,7 @@ main() {
                 '$REPO_DIR'/eval/graphs/*.log; \
                 find '$REPO_DIR' -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null; \
                 true"
-            docker ps -a --format '{{.Names}}' | grep -E '^emu_' \
+            ae_host || docker ps -a --format '{{.Names}}' | grep -E '^emu_' \
                 | xargs -r docker rm -f >/dev/null 2>&1
             ok "cleaned"
             ;;

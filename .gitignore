@@ -454,6 +454,8 @@ target
 ### Custom ignores
 emulator/qiling/*
 emulator/qiling
+# Host toolchain built by emulator/setup.sh --with-afl (the image's /opt/afl).
+emulator/.afl/
 emulator/rootfs/*
 **/out/*
 
@@ -506,3 +508,8 @@ eval/fuzz_graphs/
 # which holds the AE's own library -- re-include it
 !ae/lib/
 ae/results/
+ae/ae_full_run.log
+# The coverage list eval/graphs/bk_suspicious_inputs_covs.sh writes.
+.suspicious_inputs_cov_files.txt
+# The working copies of harnesses an artifact-evaluation run stages.
+*/harness/ae_e*_*

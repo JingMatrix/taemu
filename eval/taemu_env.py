@@ -30,6 +30,12 @@ def repo_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def host_backend():
+    """True when the emulator runs on this host (AE_BACKEND=host, after
+    emulator/setup.sh) rather than in containers of image()."""
+    return os.environ.get("AE_BACKEND", "docker") == "host"
+
+
 def image():
     return os.environ.get("TAEMU_IMAGE", DEFAULT_IMAGE)
 

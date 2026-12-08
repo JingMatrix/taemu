@@ -5,12 +5,15 @@ that the driver scripts run on a bare Linux host; all heavy lifting happens
 inside the emulator container.
 """
 
+import atexit
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -107,13 +110,25 @@ def banner(title):
 # --------------------------------------------------------------------- docker
 
 
+def host_backend():
+    """True when the experiments run the emulator on this host (AE_BACKEND=host),
+    in the environment emulator/setup.sh builds, rather than in containers."""
+    return cfg("AE_BACKEND", "docker") == "host"
+
+
 def docker_run(command, timeout=None, env=None, capture=True):
     """Run `command` (a shell string) inside a throw-away emulator container.
 
     The repository is bind-mounted at /srv and the working directory is
     /srv/emulator, so paths handed to the emulator scripts look like
     "../mitee/harness/377e_fuzz".
+
+    With AE_BACKEND=host the command runs in emulator/ on this host instead,
+    after emulator/env.sh has put the host environment in place, so the same
+    relative paths name the same files.
     """
+    if host_backend():
+        return _host_run(command, timeout=timeout, env=env, capture=capture)
     argv = [
         "docker", "run", "--rm", "--network", "host",
         "-v", f"{REPO_DIR}:/srv", "-w", "/srv/emulator",
@@ -136,6 +151,76 @@ def docker_run(command, timeout=None, env=None, capture=True):
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode("utf-8", "replace") if e.stdout else ""
         return 124, out + "\n[ae] TIMEOUT\n"
+
+
+# Process groups started in sessions of their own. A new session keeps a
+# terminal's Ctrl-C from reaching them, so they are killed here when the
+# driver exits, by an exception, an interrupt or a SIGTERM, instead of being
+# left running as orphans that hold their ports and CPUs.
+_live_groups = set()
+
+
+def track_group(pid):
+    _live_groups.add(pid)
+
+
+def untrack_group(pid):
+    _live_groups.discard(pid)
+
+
+def _kill_live_groups():
+    for pid in list(_live_groups):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    _live_groups.clear()
+
+
+def _on_interrupt(signum, frame):
+    # Kill first: the worker threads wait on these groups, and the interpreter
+    # joins them before any atexit handler would run.
+    _kill_live_groups()
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    sys.exit(128 + signum)
+
+
+atexit.register(_kill_live_groups)
+if threading.current_thread() is threading.main_thread():
+    signal.signal(signal.SIGINT, _on_interrupt)
+    signal.signal(signal.SIGTERM, _on_interrupt)
+
+
+def _host_run(command, timeout=None, env=None, capture=True):
+    run_env = dict(os.environ)
+    run_env["REDIS_HOST"] = cfg("AE_REDIS_HOST", "localhost")
+    run_env["REDIS_PORT"] = cfg("AE_REDIS_PORT", "6379")
+    run_env.update(env or {})
+    try:
+        # A session of its own, so that a timeout reaches afl-fuzz and the
+        # emulator it forks rather than only the shell.
+        p = subprocess.Popen(
+            ["bash", "-c", f". ./env.sh && {command}"],
+            cwd=os.path.join(REPO_DIR, "emulator"), env=run_env,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None,
+            start_new_session=True)
+    except OSError as e:
+        return 127, f"[ae] could not start bash: {e}\n"
+    track_group(p.pid)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, (out or b"").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = p.communicate()
+        return 124, (out or b"").decode("utf-8", "replace") + "\n[ae] TIMEOUT\n"
+    finally:
+        untrack_group(p.pid)
 
 
 def parallel(fn, items, workers=None):
@@ -171,6 +256,30 @@ def classify_crash(output):
             if name not in seen:
                 seen.append(name)
     return seen
+
+
+_INVOKE_START = "[TA_InvokeCommandEntryPoint] start"
+_INVOKE_END = "[TA_InvokeCommandEntryPoint] reach end"
+
+
+def classify_ta_crash(output):
+    """classify_crash, restricted to faults the TA itself raised.
+
+    An emulator log also holds the emulator's own failures, and the patterns
+    above match those just as well: a Unicorn error raised by the Python that
+    copies a memref back after the TA has returned reads exactly like one the
+    TA raised. A crash is the TA's when it is logged after the last command
+    started and before that command reached its end; anything later happened
+    after the TA had already returned.
+    """
+    start = output.rfind(_INVOKE_START)
+    if start < 0:
+        return []
+    during = output[start:]
+    end = during.find(_INVOKE_END)
+    if end >= 0:
+        during = during[:end]
+    return classify_crash(during)
 
 
 def df_not_reproduced(output):
@@ -458,7 +567,7 @@ def rel_to_emulator(path):
 
 def result_dir(name):
     """Directory an experiment writes to, nested when it runs as a stage."""
-    d = os.path.join(RESULTS_DIR, STAGE_OF, name)
+    d = os.path.join(RESULTS_DIR, STAGE_OF if STAGE_OF != name else "", name)
     os.makedirs(d, exist_ok=True)
     return d
 

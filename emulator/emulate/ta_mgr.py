@@ -25,7 +25,6 @@ from .ta_info import load_ta_adjacent_info
 from . import qsee_api
 # from qiling import Qiling
 from .qiling_extend import QilingExtend as Qiling
-from qiling.extensions.afl import ql_afl_fuzz, ql_afl_fuzz_custom
 from qiling.extensions.coverage import utils as cov_utils
 from .redis_queue import RedisQueue
 import unicorn
@@ -1167,6 +1166,10 @@ class TAEMU:
             if getattr(self, "_afl_started", False):
                 return  # re-entry from the multi-command wrapper: don't recurse
             self._afl_started = True
+            # Imported here rather than at module load so that runs and
+            # replays need only Qiling: unicornafl loads libunicornafl.so,
+            # which exists only where AFL++'s unicorn_mode was built.
+            from qiling.extensions.afl import ql_afl_fuzz, ql_afl_fuzz_custom
             if MULTI_CMD > 0:
                 self.log.info(f"[TAEMU] starting afl (multi-command, up to {MULTI_CMD} ops/session)")
                 ql_afl_fuzz_custom(
@@ -1479,6 +1482,7 @@ class TAEMU:
                 self.ql.hook_del(e)
             exit_hooks.clear()
             self.ql.hook_del(df_hook)
+            from qiling.extensions.afl import ql_afl_fuzz
             ql_afl_fuzz(
                 _ql,
                 input_file=input_file,

@@ -1165,7 +1165,7 @@ def build_coverage_docker_command(
         f"cov_files=( {shlex.quote(cov_dir)}/*.cov ); "
         "if [ ${#cov_files[@]} -gt 0 ]; then "
         "tmp_merged=\"$tmp_root/drcov.log\"; "
-        f"if /opt/afl/drcov-merge -u \"$tmp_merged\" \"${{cov_files[@]}}\"; then "
+        f"if \"${{TAEMU_AFL_DIR:-/opt/afl}}\"/drcov-merge -u \"$tmp_merged\" \"${{cov_files[@]}}\"; then "
         f"mv -f \"$tmp_merged\" {shlex.quote(merged)}; "
         "else "
         "status=1; "

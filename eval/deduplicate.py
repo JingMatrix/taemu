@@ -108,11 +108,24 @@ def calc_bbs_and_do_deduplication(ta_dir, coverage_path, enable_del=False):
 
 
 async def async_replay(ta_dir, input_path, container_id):
-    proc = await asyncio.create_subprocess_shell(
-        f'docker exec {taemu_env.emu_name(container_id)} ./replay_sus.sh {taemu_env.to_emulator_rel(ta_dir)} {taemu_env.to_emulator_rel(input_path)}',
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    replay = (f"./replay_sus.sh {taemu_env.to_emulator_rel(ta_dir)} "
+              f"{taemu_env.to_emulator_rel(input_path)}")
+    if taemu_env.host_backend():
+        # On the host a "container" is a worker slot: the replay runs in
+        # emulator/ itself, where the ../<tee>/... paths resolve as they do in a
+        # container's /srv/emulator.
+        proc = await asyncio.create_subprocess_shell(
+            f"bash -c '. ./env.sh && {replay}'",
+            cwd=os.path.join(taemu_env.repo_root(), "emulator"),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    else:
+        proc = await asyncio.create_subprocess_shell(
+            f"docker exec {taemu_env.emu_name(container_id)} {replay}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
     stdout, stderr = await proc.communicate()
 
     if proc.returncode != 0:
@@ -236,6 +249,9 @@ def group_pair(suspicious_input_paths):
 
 
 def shut_down(num_replay_containers, mode):
+    if mode == "coverage" and taemu_env.host_backend():
+        # No containers to stop; the redis server belongs to whoever started it.
+        exit(0)
     if mode == "coverage":
         print("[+] Stopping emulator container")
         for i in range(num_replay_containers):
@@ -275,6 +291,19 @@ async def main(mode, grouped_inputs, enable_del=False, num_replay_containers=10)
 
 
 def validate(args):
+    if taemu_env.host_backend():
+        # The replays run as local processes; they need only the recorder's
+        # redis, which the caller (ae.sh) has started.
+        if args.mode == "coverage":
+            import socket
+            host = os.environ.get("REDIS_HOST", "localhost")
+            port = int(os.environ.get("REDIS_PORT", "6379"))
+            try:
+                socket.create_connection((host, port), timeout=5).close()
+            except OSError as e:
+                print(f"[-] redis is not reachable at {host}:{port}: {e}")
+                exit(2)
+        return
     taemu_env.require_docker()
 
     if args.mode == "coverage":

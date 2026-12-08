@@ -106,7 +106,7 @@ def regen_seed_cov(harnesses):
     def replay(job):
         h, seed = job
         ae.docker_run(f"./fuzz.sh '{ae.rel_to_emulator(h)}' '{ae.rel_to_emulator(seed)}'",
-                      timeout=600, env={"TAEMU_NO_RECORD": "1"})
+                      timeout=600, env={"TAEMU_DISABLE_REDIS": "1"})
 
     ae.parallel(replay, jobs)
     return len(jobs)
@@ -179,11 +179,19 @@ def main():
         print("\n".join(out.splitlines()[-25:]))
 
     produced = collect_outputs(res_dir)
+    # eval/graphs/main.py draws the axes even when it skipped every TA (no CFG,
+    # no queue), so a PNG on its own proves nothing. Each curve it plots dumps
+    # its data to rawinfo/ (Figure 4) or df_rawinfo/ (Figure 5).
+    def curves(sub):
+        d = os.path.join(res_dir, sub)
+        return len(os.listdir(d)) if os.path.isdir(d) else 0
+    org_curves, df_curves = curves("rawinfo"), curves("df_rawinfo")
+    ae.log(f"curves plotted: Figure 4 {org_curves}, Figure 5 {df_curves}")
     checks = {}
     if args.fuzz_mode in ("ORG", "ALL"):
-        checks["figure 4 generated"] = "figure4.png" in produced
+        checks["figure 4 generated"] = "figure4.png" in produced and org_curves > 0
     if args.fuzz_mode in ("DF", "ALL"):
-        checks["figure 5 generated"] = "figure5.png" in produced
+        checks["figure 5 generated"] = "figure5.png" in produced and df_curves > 0
     for k, v in checks.items():
         ae.verdict(v, k)
     for f in ("figure4.png", "figure5.png"):

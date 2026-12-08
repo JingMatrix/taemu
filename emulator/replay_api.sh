@@ -1,5 +1,7 @@
 #!/bin/bash
 
+. "$(dirname "$0")/env.sh"
+
 base_dir="$1"
 implemented_apis="$2"
 
@@ -13,4 +15,4 @@ for file in "$base_dir"/out/*/queue/*; do
 done
 
 rm "$base_dir"/drcov.log
-/opt/afl/drcov-merge -u "$base_dir"/drcov.log "$base_dir"/out/cov/*
+"${TAEMU_AFL_DIR:-/opt/afl}"/drcov-merge -u "$base_dir"/drcov.log "$base_dir"/out/cov/*

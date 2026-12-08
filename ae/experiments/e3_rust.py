@@ -30,6 +30,12 @@ import aelib as ae
 import tables
 import stage_exploration as stage1
 
+# Exploration is borrowed from E1, but its working harnesses and logs are this
+# experiment's own: as ae_e1_* they were taken for an E1 campaign's
+# Exploration output by the stages after it, which pick up every ae_e1_*.
+stage1.PREFIX = "ae_e3rust_"
+ae.STAGE_OF = "e3_rust"
+
 
 def main():
     ap = argparse.ArgumentParser()

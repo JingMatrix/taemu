@@ -1,4 +1,5 @@
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 import pickle
 import hashlib
 import json
@@ -11,8 +12,13 @@ from tqdm import tqdm
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from typing import Optional, Callable
 import os
+import sys
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import taemu_env
 
 def naming_change(names: list[str] | str) -> list[str] | str:
     names_map = {
@@ -83,24 +89,68 @@ def _worker(fuzzing_info: FuzzingInfo):
         "not_in_cfg": not_in_cfg_bbs
     }
 
+def _apply(fi: FuzzingInfo, res):
+    """Fold one worker result back into its FuzzingInfo.
+
+    max_nodes is *accumulated*, so this must run exactly once per
+    FuzzingInfo - see the bookkeeping in parse_unique_bbs.
+    """
+    fi.accumulated_cov_bbs = res['accumulated_cov_bbs']
+    fi.unique_cov_bbs_distribution = res['unique_cov_bbs_distribution']
+    fi.raw_bbs = res['raw_bbs']
+    fi.not_in_cfg_bbs = res['not_in_cfg']
+    fi.raw_covs.max_nodes += len(fi.not_in_cfg_bbs)
+
+
 def parse_unique_bbs(fuzzing_info_list: List[FuzzingInfo]):
-    with ProcessPoolExecutor(max_workers=50) as ex:
-        futures = {
-            ex.submit(_worker, fuzzing_info): fuzzing_info for fuzzing_info in fuzzing_info_list
-        }
-        for fut in tqdm(
-            as_completed(futures),
-            total=len(fuzzing_info_list),
-            desc="Parsing unique bbs for each TA",
-        ):
-            fi = futures[fut]
-            res = fut.result()
-            fi.accumulated_cov_bbs = res['accumulated_cov_bbs']
-            fi.unique_cov_bbs_distribution = res['unique_cov_bbs_distribution']
-            fi.raw_bbs = res['raw_bbs']
-            fi.not_in_cfg_bbs = res['not_in_cfg']
-            fi.raw_covs.max_nodes += len(fi.not_in_cfg_bbs)
-            #_ = fut.result()
+    """Parse the coverage of every TA, one worker process per TA.
+
+    A worker is handed a pickled FuzzingInfo (which carries the TA's CFG) and
+    materialises a BB object per basic block per coverage file, so its peak
+    footprint is on the order of a gigabyte for a long campaign. The pool used
+    to be a hard-coded 50 workers, which OOM-killed a child - reported as
+    BrokenProcessPool, with nothing else to go on - on any machine smaller than
+    the one this was developed on. Size it from the machine instead, and if a
+    worker is still killed, finish the remaining TAs in this process rather
+    than losing the run.
+    """
+    # ~1 GB per worker is deliberately generous: it is the long-campaign case
+    # that kills machines, and being too conservative only costs wall clock.
+    workers = taemu_env.pool_workers(
+        per_worker_mb=int(os.environ.get("AE_GRAPH_WORKER_MB") or 1024),
+        n_items=len(fuzzing_info_list),
+        env_var="AE_GRAPH_WORKERS",
+    )
+    logger.info(f"[+] parsing unique bbs for {len(fuzzing_info_list)} TAs "
+                f"with {workers} worker(s), "
+                f"{taemu_env.available_mb()} MB available")
+
+    todo = list(fuzzing_info_list)
+    done = []
+    if workers > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                futures = {ex.submit(_worker, fi): fi for fi in todo}
+                for fut in tqdm(
+                    as_completed(futures),
+                    total=len(todo),
+                    desc="Parsing unique bbs for each TA",
+                ):
+                    fi = futures[fut]
+                    _apply(fi, fut.result())
+                    done.append(id(fi))
+        except BrokenProcessPool:
+            logger.warning(
+                f"[-] a coverage worker was killed (almost certainly out of "
+                f"memory: {taemu_env.available_mb()} MB available for "
+                f"{workers} workers). Finishing the remaining TAs in this "
+                f"process - slower, but it completes. Set AE_GRAPH_WORKERS "
+                f"to pin the pool size.")
+
+    remaining = [fi for fi in todo if id(fi) not in set(done)]
+    if remaining:
+        for fi in tqdm(remaining, desc="Parsing unique bbs (serial)"):
+            _apply(fi, _worker(fi))
     logger.info(f"[+] Finished parsing unique bbs for all TAs")
 
 
@@ -157,8 +207,8 @@ def _group_fuzzing_info_list(
     return new_fuzzing_imap_by_field
 
 
-def org_dump_info(y_values, x_values, name, path):
-    info_path = os.path.join(path, "eval/graphs/rawinfo/")
+def org_dump_info(y_values, x_values, name, path, out_dir=None):
+    info_path = os.path.join(out_dir or os.path.join(path, "eval/graphs"), "rawinfo")
     if not os.path.exists(info_path):
         os.makedirs(info_path)
     open(os.path.join(info_path, f'org_{name}.json'), 'w+').write(
@@ -175,6 +225,7 @@ def org_control_flow_graph(
     grouping_field_name: Optional[str] = None,
     show_rate: bool = False,
     path: str = None,
+    out_dir: str = None,
 ):
     fuzzing_info_list = [
         each
@@ -280,7 +331,8 @@ def org_control_flow_graph(
             if not show_rate
             else [count / fuzzing_info.raw_covs.max_nodes * 100 for count in counts]
         )
-        org_dump_info(y_values, x_values, naming_change(fuzzing_info.raw_fuzzing_info.id), path)
+        org_dump_info(y_values, x_values, naming_change(fuzzing_info.raw_fuzzing_info.id),
+                      path, out_dir=out_dir)
         ax.plot(
             x_values,
             y_values,
@@ -316,14 +368,22 @@ def org_control_flow_graph(
         if show_rate:
             ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"{x:.0f}%"))
 
-        ax.set_xlim(0, 24)
-
-        # Set x-axis ticks at 4 hour intervals: 0, 4, 8, 12, 16, 20, 24
-        tick_positions = list(range(0, 25, 4))
+        # The axis follows the campaign length instead of a fixed 24 h: a
+        # shorter run (e.g. an artifact evaluation) would otherwise be squeezed
+        # into the left edge of a 24 h axis.
+        hours = max(max_timestamps / 3600.0, max(x_values) if x_values else 0.0)
+        hours = hours or 1.0
+        ax.set_xlim(0, hours)
+        tick_positions = [hours * i / 6.0 for i in range(7)]
         ax.set_xticks(tick_positions)
-        ax.set_xticklabels(
-            [str(t) for t in tick_positions], rotation=45, ha="right", fontsize=8
-        )
+        # Below two hours the axis is labelled in minutes; "0.166667 hours" is
+        # not a useful tick label.
+        if hours <= 2:
+            labels = [f"{t * 60:.0f}" for t in tick_positions]
+            ax.set_xlabel("Duration (minutes)", fontsize=10, fontweight="bold")
+        else:
+            labels = [f"{t:.1f}" for t in tick_positions]
+        ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
 
     # Hide unused subplots
     for idx in range(num_plots, len(axes)):
@@ -389,7 +449,11 @@ def gather_suspicious_inputs_covs(df_bar_key: str, df_group_finfo: GroupedFuzzin
     # align with x axis, so should be id or harness_path
     suspicious_inputs_bbs = list()
     harness_path = df_group_finfo.raw_fuzzing_info.harness_path
-    harness_name = harness_path[harness_path.rfind("TA_GP_emulator/")+len("TA_GP_emulator/"):]
+    # The backup mirrors the repository tree, so the lookup key is the harness
+    # path relative to the repository root. Slicing at "TA_GP_emulator/" broke
+    # silently for any other checkout: rfind returns -1 and the slice starts at
+    # index 14 of the absolute path.
+    harness_name = os.path.relpath(harness_path, taemu_env.repo_root())
     suspicious_inputs_covs = f'{bk_suspicious_inputs_cov_rdir}/{harness_name}/out/cov' 
     if bar_field_name == "id":
         file = df_bar_key.split("_")[-2] + ".cov"
@@ -429,9 +493,10 @@ def longest_overlapped_bbs_trace(suspicious_inputs_bbs: list[BB], df_fuzzing_dir
             break
     return longest_overlapped_bbs
 
-def df_dump_info(basics, part_one, part_two, part_three, df_snapshot, name, path):
+def df_dump_info(basics, part_one, part_two, part_three, df_snapshot, name, path,
+                 out_dir=None):
     #TODO: also dump list of BBs of sus input and basics BBs <- merge this data across same harness runs
-    info_path = os.path.join(path, "eval/graphs/df_rawinfo/")
+    info_path = os.path.join(out_dir or os.path.join(path, "eval/graphs"), "df_rawinfo")
     if not os.path.exists(info_path):
         os.makedirs(info_path)
     open(os.path.join(info_path, f'df_{name}.json'), 'w+').write(
@@ -450,6 +515,7 @@ def df_control_flow_graph(
     bk_suspicious_inputs_cov_rdir: str,
     show_rate: bool = False,
     path = None,
+    out_dir: str = None,
 ):
     bar_field_name = "id"
     grouping_field_name = "harness_path"
@@ -576,8 +642,11 @@ def df_control_flow_graph(
                     part_two_segments.append(part_two_segment_cnt)   
                     part_three_segments.append(part_three_segment_cnt)
                     coverage_denominators.append(coverage_denominator)
-                except:
-                    print(f'something went wrong in DF snapshot processing')
+                except Exception as e:
+                    # Do not swallow the reason: the most common one is that the
+                    # ORG pass has not run (it fills accumulated_cov_bbs), i.e.
+                    # the figure needs --fuzz_mode ALL rather than DF.
+                    logger.warning(f"DF snapshot processing failed: {e!r}")
                 
                 # Store data
                 bar_labels.append(
@@ -613,19 +682,44 @@ def df_control_flow_graph(
         )
 
         df_dump_info(basic_segments, part_one_segments, part_two_segments, part_three_segments, df_snapshot, 
-                    f'{vanilla_fuzzing_info.raw_fuzzing_info.tee}_{naming_change(vanilla_id)}', path)
+                    f'{vanilla_fuzzing_info.raw_fuzzing_info.tee}_{naming_change(vanilla_id)}', path,
+                    out_dir=out_dir)
 
         x = np.arange(len(basic_segments))
-        if show_rate:
-            basic_segments = [b / d * 100 for b, d in zip(basic_segments, coverage_denominators)]
-            part_one_segments = [b / d * 100 for b, d in zip(part_one_segments, coverage_denominators)]
-            part_two_segments = [b / d * 100 for b, d in zip(part_two_segments, coverage_denominators)]
-            part_three_segments = [b / d * 100 for b, d in zip(part_three_segments, coverage_denominators)]
-        
-        ax.bar(x, basic_segments, label="Basic")
-        ax.bar(x, part_one_segments, bottom=basic_segments, label="Part 1")
-        ax.bar(x, part_two_segments, bottom=np.array(basic_segments)+np.array(part_one_segments), label="Part 2")
-        ax.bar(x, part_three_segments, bottom=np.array(basic_segments)+np.array(part_one_segments)+np.array(part_two_segments), label="Part 3")
+        # Figure 5 counts basic blocks; --show_rate only applies to Figure 4,
+        # where coverage is a fraction of the TA's reachable blocks.
+
+        # One bar per snapshot, stacked in the order of the paper's caption:
+        # the blocks executed up to the second fetch, then those also covered
+        # by the seed that triggered the double fetch, then those also covered
+        # during Exploration, then the ones only Fetch-Anchored Fuzzing reached.
+        b = np.array(basic_segments)
+        p1 = np.array(part_one_segments)
+        p2 = np.array(part_two_segments)
+        ax.bar(x, basic_segments, label="Executed until the second fetch")
+        ax.bar(x, part_one_segments, bottom=b,
+               label="Also covered by the triggering seed")
+        ax.bar(x, part_two_segments, bottom=b + p1,
+               label="Also covered during Exploration")
+        ax.bar(x, part_three_segments, bottom=b + p1 + p2,
+               label="Only covered during Fetch-Anchored Fuzzing")
+
+        ax.set_xlabel("Double-fetch snapshot", fontsize=10)
+        ax.set_ylabel("Covered basic blocks", fontsize=10)
+        # Basic blocks are counted, so the axis carries whole numbers only.
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        # Snapshots are discrete: number them 1..n rather than letting matplotlib
+        # put half-snapshots on the axis. Thin the labels out when there are many.
+        step = max(1, len(x) // 20)
+        ax.set_xticks(x[::step])
+        ax.set_xticklabels([str(i + 1) for i in x[::step]], fontsize=8)
+        ax.set_xlim(-0.6, len(x) - 0.4)
+        # Leave room for the legend instead of drawing it over the tallest bar.
+        totals = b + p1 + np.array(part_two_segments) + np.array(part_three_segments)
+        if len(totals):
+            ax.set_ylim(0, max(totals) * 1.28)
+        ax.legend(loc="upper right", fontsize=7)
+        ax.grid(True, alpha=0.3, linestyle="--", linewidth=0.8, axis="y")
 
         ax.set_title(
             f"Harness: {naming_change(vanilla_id)}",

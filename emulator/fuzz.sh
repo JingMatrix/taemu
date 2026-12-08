@@ -2,7 +2,7 @@
 
 # Purpose: Run AFL++ fuzzing for a TA harness or replay a single seed through
 # python3 -m emulate while collecting coverage/crash artifacts.
-# Depends on: emulator Docker environment, AFL++ tools, python3 -m emulate,
+# Depends on: emulator environment (Docker, or ./setup.sh on the host), AFL++ tools, python3 -m emulate,
 # harness.py, TA .ta/.elf binary, adjacent .json/.yml metadata, and rootfs/.
 # Input: Harness/TA path; either fuzz options (--out_suffix, --in_dir, --out_dir,
 # --triage_hook, --triage_report_dir, --log_file) or a replay seed plus emulator args.
@@ -38,13 +38,8 @@ fi
 redis_arg=()
 [ -n "${TAEMU_DISABLE_REDIS:-}" ] && redis_arg=(--disable-redis)
 
-if [ ! -f /.dockerenv ]; then
-    echo "Not running inside emulator Docker. Execute ./run-docker.sh first."
-    exit 1
-fi
 
-
-cd /srv/emulator
+. "$(dirname "$0")/env.sh"
 
 target_path="$1"
 shift

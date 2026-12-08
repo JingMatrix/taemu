@@ -1,6 +1,6 @@
 #!/bin/bash
 # Triage 9811_mc multi-cmd crashes: replay each, classify real-OOB vs NOTIMPL artifact.
-cd /srv/emulator
+. "$(dirname "$0")/env.sh"
 echo "### 9811_mc crash files:"
 ls -la ../mitee/harness/9811_mc/out/default/crashes/ 2>/dev/null | grep -vE "README|^total|^d"
 for f in ../mitee/harness/9811_mc/out/default/crashes/id:*; do
