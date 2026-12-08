@@ -141,7 +141,8 @@ def setup_params_fuzz(ql: Qiling, cmd, ptypes, params:List[Param]):
 
 def setup_params(ql: Qiling, session: 'Session', cmd, ptypes, params:List[Param], is_32bit=False):
     if session is not None:
-        ql.os.fcall.cc.setRawParam(0, session.session_id_mem)
+        # GP: the session context the TA stored in TA_OpenSessionEntryPoint.
+        ql.os.fcall.cc.setRawParam(0, session.context)
     ql.os.fcall.cc.setRawParam(1, cmd)
     ql.os.fcall.cc.setRawParam(2, ptypes)
     params_mem = ql.mem.map_anywhere(

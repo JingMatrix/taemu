@@ -2,7 +2,19 @@ from .params import *
 from qiling import Qiling
 import struct, os
 
-# === NEW BUG: vk_everyman_write_unsheltered stack overflow (vaultkeeper) =====
+# === vk_everyman_write_unsheltered: the stack copy is BOUNDED (no overflow) ===
+#
+# RETRACTED: this harness was written to show a stack overflow, and the gates
+# below make it unreachable. Read from the instructions:
+#   - 0x12c8c b.lo: only a type word below 0x16 reaches the copy (see below);
+#     the 0x16 the harness used went to the unsupported-type log instead.
+#   - 0x12f14 sub w3,len,#0x21; cmn w3,#0x21; b.hi 0x12fac: the carry is set,
+#     and the copy taken, only when the subtraction wrapped, i.e. for len in
+#     [1..0x20]. Every longer length goes to the error return -10002 at
+#     0x12fa4. The 40-byte buffer therefore never receives more than 0x20.
+# The harness stays as the negative control: no length overflows the buffer.
+#
+# Original (incorrect) analysis kept below for the record.
 # Target: Samsung S24 Ultra (SM-S928B) VaultKeeper QTEE TA, vaultkeeper.ta.
 # Handler: vk_everyman_write_unsheltered@0x12c1c (WRITE_UNSHELTERED, cmd 0xC000C07).
 #
@@ -19,9 +31,13 @@ import struct, os
 #   saved x29   = [x29+0x00]   saved x30 = [x29+0x08]
 #
 # BUG (no upper clamp on an attacker length):
-#   0x12c84 ldr w3,[x19,#4]; cmp #0x16; b.lo  -> floor (size >= 0x16) only
+#   0x12c84 ldr w3,[x19,#4]; cmp #0x16; b.lo 0x12e6c
+#            -> only a type word BELOW 0x16 reaches the copy: at 0x12e6c a type
+#               whose bit in the mask 0x1EA7F0 is clear (0-3, 11, 12, 14, 16, 21)
+#               branches straight to the length check at 0x12f14. A type >= 0x16
+#               falls through to the unsupported-type log and never copies.
 #   0x12f14 ldr w3,[x19,#0x28]; sub #0x21; cmn #0x21; b.hi 0x12fac
-#            -> rejects ONLY len in [1..0x20]; len>=0x21 falls through (NO ceiling)
+#            -> COPIES ONLY len in [1..0x20]; len>=0x21 goes to the -10002 return
 #   0x12fc8 ldr w2,[x19,#0x28]     ; len = req[+0x28]  (full u32, up to 4 GiB)
 #   0x12fcc add x1,x19,#8          ; src = req+8       (attacker bytes)
 #   0x12fd0 sub x0,x29,#0x30       ; dst = the 40-byte stack buffer
@@ -42,6 +58,10 @@ STRUCT_BASE  = 0x53000000   # the request descriptor (x1 -> x19)
 SRC_BASE     = STRUCT_BASE  # src = struct+8 (same region; +8 is inside the struct page)
 CTX_BASE     = 0x53100000   # x0 -> x21 (ctx; must be non-null/mapped)
 AUX_BASE     = 0x53200000   # x2 -> x20 (resp/aux; must be non-null/mapped)
+# After the copy, 0x13000 bl 0x910 tail-calls the vault's write callback held
+# at ctx+0x108 (0x910 is `br x4`). A zeroed ctx made every copied length fetch
+# from 0 -- a crash the harness made, not the TA. Stage a stub that returns 0.
+CALLBACK_STUB = 0x53300000
 REGION_SIZE  = 0x20000      # large enough that src+len stays mapped for the *read*
 
 # default overflow size (> 0x28 to corrupt the canary). VK_WSIZE forces a value.
@@ -55,6 +75,15 @@ def init_fuzz(emu, sid):
             ql.mem.map(base, REGION_SIZE, info=f"[vkw] {name}")
         except Exception as e:
             ql.log.warning(f"[vkw] map {name} @ {hex(base)}: {e}")
+    try:
+        ql.mem.map(CALLBACK_STUB, 0x1000, info="[vkw] write callback stub")
+    except Exception as e:
+        ql.log.warning(f"[vkw] map callback stub: {e}")
+
+    def _callback(ql, user_data=None):
+        ql.arch.regs.x0 = 0
+        ql.arch.regs.pc = ql.arch.regs.x30
+    ql.hook_address(_callback, CALLBACK_STUB)
     # AFL_EXIT landing pad (benign returns go to x30=0x13370; map it so the
     # return doesn't fault before the _end pivot/exit catches it).
     pad = 0x13370 & ~0xFFF
@@ -66,11 +95,16 @@ def init_fuzz(emu, sid):
     print(f"[vkw] init: struct@{hex(STRUCT_BASE)} ctx@{hex(CTX_BASE)} aux@{hex(AUX_BASE)}")
 
 
+# A type word the gate at 0x12c84 sends to the length check and the copy.
+TYPE_TO_COPY = 0x0
+
+
 def _build_struct(size):
-    # The descriptor: field[+4] = type/subcmd (must be >= 0x16 to pass 0x12c84),
+    # The descriptor: field[+4] = type/subcmd (below 0x16 with its bit in
+    # 0x1EA7F0 clear, to reach the copy through 0x12e6c),
     # field[+0x28] = copy length (the unbounded one), bytes from +8 = the source.
     s = bytearray(REGION_SIZE)
-    struct.pack_into("<I", s, 0x04, 0x16)                 # [+4] >= 0x16 gate
+    struct.pack_into("<I", s, 0x04, TYPE_TO_COPY)         # [+4] type reaching the copy
     struct.pack_into("<I", s, 0x28, size & 0xFFFFFFFF)    # [+0x28] copy length (UNBOUNDED)
     # source bytes start at struct+8; fill with a recognizable pattern. The bytes
     # that land on the canary (fp-8) and saved x29/x30 are 'A' too, so a canary
@@ -78,7 +112,7 @@ def _build_struct(size):
     # at +0x28 with the pattern (re-stamp after).
     for i in range(8, min(REGION_SIZE, 8 + max(size, 0x40))):
         s[i] = 0x41
-    struct.pack_into("<I", s, 0x04, 0x16)                 # re-stamp gate (in case overwritten)
+    struct.pack_into("<I", s, 0x04, TYPE_TO_COPY)         # re-stamp type (in case overwritten)
     struct.pack_into("<I", s, 0x28, size & 0xFFFFFFFF)    # re-stamp length
     return bytes(s)
 
@@ -94,6 +128,7 @@ def place_input_callback(ql: Qiling, input: bytes, _: int):
 
     ql.mem.write(STRUCT_BASE, _build_struct(size))
     ql.mem.write(CTX_BASE, b"\x00" * 0x200)
+    ql.mem.write(CTX_BASE + 0x108, CALLBACK_STUB.to_bytes(8, "little"))
     ql.mem.write(AUX_BASE, b"\x00" * 0x200)
 
     setup_params_fuzz(ql, 0, 0, [NoneParam(), NoneParam(), NoneParam(), NoneParam()])

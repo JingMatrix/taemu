@@ -42,6 +42,28 @@ def _emit(ql, cmd, pt, params):
     setup_params_fuzz(ql, cmd, pt, params)
 
 
+# The sidecar points TA_OpenSessionEntryPoint at a `return 0` gadget
+# (image+0x26568): the real one (image+0x222f8) refuses any paramTypes but 1,
+# and TAEmu opens sessions without parameters. What the real one does on
+# success is TEE_Malloc(0x98, 0) and store the pointer through
+# *sessionContext; every command then reads that block (GPMESE_Transceive reads
+# ctx+0x70). Stand in for it, so the commands get the context the TA would
+# have made rather than NULL.
+SESSION_CONTEXT_SIZE = 0x98
+
+
+def init_fuzz(ta_mgr, sid):
+    from types import SimpleNamespace
+    from emulate.gp.utils.string import malloc_core
+    ql = ta_mgr.ql
+    hook = SimpleNamespace(func_name="2e8f init_fuzz (OpenSession stand-in)", emu=ta_mgr)
+    context = malloc_core(ql, SESSION_CONTEXT_SIZE, hook, True)
+    ql.mem.write(context, b"\x00" * SESSION_CONTEXT_SIZE)
+    ta_mgr.fuzz_session.context = context
+    ql.os.fcall.cc.setRawParam(0, context)
+    print(f"[2e8f init_fuzz] session context {context:#x} ({SESSION_CONTEXT_SIZE:#x} bytes)")
+
+
 def place_input_callback(ql: Qiling, input: bytes, _: int):
     if MODE == "gc":
         # poison the flipped slots as VALUE; honest paramTypes = VALUE_INPUT nibbles.

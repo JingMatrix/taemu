@@ -41,8 +41,14 @@ def init_fuzz(ta_mgr, sid):
     Create: allocate the 3 verdict buffers + the valid-flag byte and wire the .data
     struct descriptors so the SET/GET copy paths have valid backing memory."""
     ql = ta_mgr.ql
+    # Allocate on TAEmu's guarded heap, as Create's TEE_Malloc would: the TA's
+    # own TA_DestroyEntryPoint frees these buffers, and a bare mapping made
+    # that free read as heap corruption.
+    from types import SimpleNamespace
+    from emulate.gp.utils.string import malloc_core
+    hook = SimpleNamespace(func_name="68bcd init_fuzz (Create stand-in)", emu=ta_mgr)
     def alloc(n):
-        return ql.mem.map_anywhere(max(n, 0x1000), minaddr=0xcccc0000, perms=3, info="bioagent_global")
+        return malloc_core(ql, n, hook, True)
     method_buf = alloc(0x20)
     fplist_buf = alloc(0x400)
     authtok_buf = alloc(0x20)

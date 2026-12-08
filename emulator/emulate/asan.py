@@ -143,6 +143,10 @@ def asan_hook_redzone_mem_rw(redzone, size, ql: Qiling):
     inst.hook_redzone_mem_rw(redzone, size)
 
 
+# An inaccessible page after each redzoned param region.
+PARAM_GUARD_SIZE = 0x1000
+
+
 def install_param_redzones(ql, emu, data, size, minaddr):
     """Map a redzoned region for a TEE_Param memref buffer:
     [redzone_before][ data (size) ][redzone_after ... page end].
@@ -156,7 +160,14 @@ def install_param_redzones(ql, emu, data, size, minaddr):
 
     Returns (user_ptr, region_base, real_size)."""
     real_size = memory_alignment_round_up(size + 2 * ASAN_REDZONE_SIZE, 0x1000)
-    region = ql.mem.map_anywhere(real_size, minaddr=minaddr, perms=3, info="shared_redzoned_param")
+    # A redzone only catches an access that lands in it. Regions are placed
+    # back to back, so a read far past one buffer (a985's off-by-0x1000 index)
+    # skips the 0x20-byte redzone and reads the next param's data silently.
+    # Follow each region with a page no access is allowed to.
+    region = ql.mem.map_anywhere(
+        real_size + PARAM_GUARD_SIZE, minaddr=minaddr, perms=3, info="shared_redzoned_param"
+    )
+    ql.mem.protect(region + real_size, PARAM_GUARD_SIZE, 0)
     user = region + ASAN_REDZONE_SIZE
     if data:
         ql.mem.write(user, bytes(data[:size]))

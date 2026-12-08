@@ -513,3 +513,4 @@ ae/ae_full_run.log
 .suspicious_inputs_cov_files.txt
 # The working copies of harnesses an artifact-evaluation run stages.
 */harness/ae_e*_*
+emulator/.snapshots/

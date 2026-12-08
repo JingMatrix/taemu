@@ -78,12 +78,48 @@ def tee_get_cpuid(ql: Qiling, hook_data):
 
 # --- API stubs carried over from main (2058fea) ---
 
+def _no_secure_element(ql: Qiling, hook_data):
+    # (session, aid, aidLen, channel*): there is no secure element behind the
+    # emulator, so a channel cannot be opened. Forwarding to TEE_OpenTASession
+    # read these four arguments as a TA session's and wrote through a misread
+    # pointer.
+    ql.log.info(f"{hook_data.func_name}: no secure element -> TEE_ERROR_COMMUNICATION")
+    ql.os.fcall.cc.setReturnValue(TEE_ERROR_COMMUNICATION)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
 def TEE_SESessionOpenBasicChannel(ql: Qiling, hook_data):
-    TEE_OpenTASession(ql, hook_data)
+    _no_secure_element(ql, hook_data)
 
 
 def TEE_SESessionOpenLogicalChannel(ql: Qiling, hook_data):
-    TEE_OpenTASession(ql, hook_data)
+    _no_secure_element(ql, hook_data)
+
+
+# C11 <threads.h> mutexes. A run has one thread, so every lock is free and
+# every call succeeds (thrd_success is 0).
+def mtx_init(ql: Qiling, hook_data):
+    ql.os.fcall.cc.setReturnValue(0)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
+def mtx_lock(ql: Qiling, hook_data):
+    ql.os.fcall.cc.setReturnValue(0)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
+def mtx_trylock(ql: Qiling, hook_data):
+    ql.os.fcall.cc.setReturnValue(0)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
+def mtx_unlock(ql: Qiling, hook_data):
+    ql.os.fcall.cc.setReturnValue(0)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
+def mtx_destroy(ql: Qiling, hook_data):
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
 
 
 def TEE_SEChannelGetNumber_ext(ql: Qiling, hook_data):

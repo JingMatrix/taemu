@@ -471,7 +471,32 @@ def pthread_once(ql: Qiling, hook_data):
     except unicorn.unicorn_py3.unicorn.UcError:
         pass
     ql.log.info(f"pthread_once -> running init_routine {hex(init)}")
-    ql.arch.regs.arch_pc = init   # lr still points at pthread_once's caller
+    # init_routine returns void, so whatever it leaves in w0 is not
+    # pthread_once's result; a caller such as BoringSSL's CRYPTO_once aborts on
+    # nonzero. Return through a trampoline that answers 0 to the real caller.
+    trampoline = _once_trampoline(ql)
+    ql._pthread_once_returns.append(ql.arch.regs.lr)
+    ql.arch.regs.lr = trampoline
+    ql.arch.regs.arch_pc = init
+
+
+def _once_return(ql, user_data=None):
+    # Through the calling convention, so r0 is written on Arm and x0 on
+    # AArch64; a register name the architecture lacks is silently ignored.
+    ql.os.fcall.cc.setReturnValue(0)
+    ql.arch.regs.arch_pc = ql._pthread_once_returns.pop()
+
+
+def _once_trampoline(ql) -> int:
+    """The address init routines return to, mapped and hooked once per run.
+    Nested pthread_once calls return through it in LIFO order."""
+    addr = getattr(ql, "_pthread_once_trampoline", None)
+    if addr is None:
+        addr = ql.mem.map_anywhere(0x1000, minaddr=0x70000, info="[pthread_once] return")
+        ql._pthread_once_trampoline = addr
+        ql._pthread_once_returns = []
+        ql.hook_address(_once_return, addr)
+    return addr
 
 
 # --- errno / mmap / driver registration -------------------------------------
@@ -482,16 +507,12 @@ def pthread_once(ql: Qiling, hook_data):
 # TAs). These are runtime plumbing, not security-relevant logic -- model them
 # benignly so the TA reaches TA_InvokeCommandEntryPoint.
 
-_errno_addr = None
-
 def get_errno_addr(ql: Qiling, hook_data):
     # libc get_errno_addr()/__errno_location() returns a stable int* the TA
-    # reads/writes errno through. Back it with a single page mapped on first use.
-    global _errno_addr
-    if _errno_addr is None:
-        _errno_addr = ql.mem.map_anywhere(0x1000, minaddr=0x70000, perms=UC_PROT_READ | UC_PROT_WRITE, info="errno")
-        ql.mem.write(_errno_addr, b"\x00" * 8)
-    ql.os.fcall.cc.setReturnValue(_errno_addr)
+    # reads/writes errno through: the run's one errno cell, which the libc
+    # models (strtoul and the like) also write.
+    from .gp_api import errno_cell
+    ql.os.fcall.cc.setReturnValue(errno_cell(ql))
     ql.arch.regs.arch_pc = ql.arch.regs.lr
 
 def __errno_location(ql: Qiling, hook_data):

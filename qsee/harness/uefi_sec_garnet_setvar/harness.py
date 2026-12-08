@@ -77,8 +77,8 @@ def _registrar_hook(ql):
           f"end+n={dst + n:#x} scratch_end={SCRATCH_USER + SCRATCH_CAP:#x}")
     if n:
         # software asan check (sets arch_pc=CRASH_PC=0xdeadbeef if dst..dst+n hits a redzone)
-        if _registrar_hook.emu is not None and not asan.is_access_valid(
-                ql, _registrar_hook.emu.HEAP, dst, n, "uefi_garnet_CopyMem", is_write=True):
+        if _registrar_hook.emu is not None and not _registrar_hook.emu.asan.is_access_valid(
+                _registrar_hook.emu.HEAP, dst, n, "uefi_garnet_CopyMem", is_write=True):
             return  # CRASH_PC set -> AFL/replay crash; do not continue
         try:
             buf = ql.arch.uc.mem_read(src, n)
@@ -95,6 +95,24 @@ def _registrar_hook(ql):
 _registrar_hook.cursor = 0
 _registrar_hook.emu = None
 _registrar_hook.base = None
+# The registers the clamp reads. The emulator sets up the entry's own registers
+# and stack after place_input returns, so they are applied when the clamp's
+# first instruction is reached rather than in place_input.
+_registrar_hook.staged = None
+
+
+def _apply_staged(ql):
+    staged = _registrar_hook.staged
+    if staged is None:
+        return
+    r = ql.arch.regs
+    for name, value in staged.items():
+        setattr(r, name, value)
+    # [sp] = used bytes (clamp `ldr w25,[sp]`)
+    try:
+        ql.mem.write_ptr(r.sp + 0x00, USED)
+    except Exception as e:
+        ql.log.warning(f"[uefi_garnet] [sp]<-used write: {e}")
 
 
 def init_fuzz(emu, sid):
@@ -129,6 +147,8 @@ def init_fuzz(emu, sid):
     _registrar_hook.base = base
 
     def _code_hook(ql, addr, size):
+        if addr == base + CLAMP_ENTRY:
+            _apply_staged(ql)
         if addr == base + 0x7e38:           # `subs w22, (cap-used), DataSize`
             r = ql.arch.regs
             rem = r.w8 & 0xffffffff
@@ -174,18 +194,14 @@ def place_input_callback(ql: Qiling, input: bytes, _: int):
 
     setup_params_fuzz(ql, 1, 3, [NoneParam(), NoneParam(), NoneParam(), NoneParam()])
 
-    r = ql.arch.regs
-    r.x19 = HEADER_BASE                 # &header (clamp `ldr w8,[x19]` = cap)
-    r.x20 = SCRATCH_USER               # NAME-copy dst base (0x7eac path; unused here, USED=0)
-    r.x23 = max(data_len, 0) & 0xFFFFFFFF   # w23 = DataSize (the clamped attacker length)
-    r.x24 = DATA_BASE                  # DataBuffer source (0x7eec DATA copy `mov x0,x24`)
-    r.x21 = 0x80000002                 # w21 used by the reject path (add w22,w21,#7)
-    # [sp] = used bytes (clamp `ldr w25,[sp]`); the entry sp is the InvokeCommand stack.
-    try:
-        ql.mem.write_ptr(r.sp + 0x00, USED)
-    except Exception as e:
-        ql.log.warning(f"[uefi_garnet] [sp]<-used write: {e}")
-    r.x30 = AFL_EXIT
+    _registrar_hook.staged = {
+        "x19": HEADER_BASE,                 # &header (clamp `ldr w8,[x19]` = cap)
+        "x20": SCRATCH_USER,                # NAME-copy dst base (0x7eac path; unused here)
+        "x23": max(data_len, 0) & 0xFFFFFFFF,  # w23 = DataSize (the clamped attacker length)
+        "x24": DATA_BASE,                   # DataBuffer source (0x7eec DATA copy `mov x0,x24`)
+        "x21": 0x80000002,                  # w21 used by the reject path (add w22,w21,#7)
+        "x30": AFL_EXIT,
+    }
 
     print(f"[uefi_garnet] clamp-entry@{hex(CLAMP_ENTRY)} DataSize={data_len:#x} "
           f"scratch_cap={hex(SCRATCH_CAP)} used={hex(USED)} "

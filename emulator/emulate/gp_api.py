@@ -177,6 +177,37 @@ def memcmp(ql: Qiling, hook_data):
     TEE_MemCompare(ql, hook_data)
 
 
+def memchr(ql: Qiling, hook_data):
+    """void *memchr(const void *s, int c, size_t n): the first c in s[0..n)."""
+    p = ql.os.resolve_fcall_params({"s": POINTER, "c": INT, "n": POINTER})
+    s, c, n = p["s"], p["c"] & 0xFF, p["n"]
+    hook_data.emu.update_shm(s)
+    try:
+        # memchr reads only up to the first match, so check that span. Read a
+        # page at a time, never across a page boundary: a match before the end
+        # of a mapping must be found even when n reaches past it.
+        found = None
+        off = 0
+        while off < n:
+            in_page = 0x1000 - ((s + off) & 0xFFF)
+            chunk = bytes(ql.mem.read(s + off, min(in_page, n - off)))
+            at = chunk.find(bytes([c]))
+            if at >= 0:
+                found = s + off + at
+                break
+            off += len(chunk)
+        span = (found - s + 1) if found is not None else n
+        if span and not hook_data.emu.asan.is_access_valid(
+            hook_data.emu.HEAP, s, span, hook_data.func_name
+        ):
+            return
+    except unicorn.unicorn_py3.unicorn.UcError:
+        crash(ql, hook_data.func_name)
+        return
+    ql.os.fcall.cc.setReturnValue(found or 0)
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
+
+
 def TEE_GetREETime(ql: Qiling, hook_data):
     time_data = ql.os.resolve_fcall_params({"time": POINTER})["time"]
     try:
@@ -418,7 +449,7 @@ def snprintf(ql: Qiling, hook_data):
                 return
         full_len = len(out_str)
         out_str = out_str[: n - 1]
-        out_str = out_str.encode("latin-1") + b"\x00"
+        out_str = out_str.encode("latin-1", errors="replace") + b"\x00"
         ql.log.info(
             f'{hook_data.func_name}: len: {hex(n)} "{out_str}" written to {hex(s)}, lr: {hex(ql.arch.regs.lr)}'
         )
@@ -428,8 +459,7 @@ def snprintf(ql: Qiling, hook_data):
             return
         ql.mem.write(s, out_str)
         hook_data.emu.writeback_shm(s, len(out_str))
-    except unicorn.unicorn_py3.unicorn.UcError as e:
-        raise e
+    except unicorn.unicorn_py3.unicorn.UcError:
         crash(ql, hook_data.func_name)
         return
 
@@ -460,7 +490,7 @@ def sprintf(ql: Qiling, hook_data):
                 crash_notimpl(ql, f"format string not supported: {format_param}")
                 return
         full_len = len(out_str)
-        out_str = out_str.encode("latin-1") + b"\x00"
+        out_str = out_str.encode("latin-1", errors="replace") + b"\x00"
         ql.log.info(f'{hook_data.func_name}: "{out_str}" written to {hex(s)}')
         if not hook_data.emu.asan.is_access_valid(
             hook_data.emu.HEAP, s, len(out_str), hook_data.func_name, is_write=True
@@ -488,7 +518,7 @@ def vsprintf(ql: Qiling, hook_data):
     try:
         p = ql.os.resolve_fcall_params({"s": POINTER, "format": STRING})
         out = p["format"].encode("latin-1", "replace") + b"\x00"
-        if asan.is_access_valid(ql, hook_data.emu.HEAP, p["s"], len(out), hook_data.func_name, is_write=True):
+        if hook_data.emu.asan.is_access_valid(hook_data.emu.HEAP, p["s"], len(out), hook_data.func_name, is_write=True):
             ql.mem.write(p["s"], out)
         ql.os.fcall.cc.setReturnValue(len(out) - 1)
     except unicorn.unicorn_py3.unicorn.UcError:
@@ -617,7 +647,7 @@ def stpcpy(ql: Qiling, hook_data):
     hook_data.emu.update_shm(src)
     try:
         s = read_c_str(ql, src)
-        if not asan.is_access_valid(ql, hook_data.emu.HEAP, dst, len(s) + 1, hook_data.func_name, is_write=True):
+        if not hook_data.emu.asan.is_access_valid(hook_data.emu.HEAP, dst, len(s) + 1, hook_data.func_name, is_write=True):
             return
         ql.mem.write(dst, s + b"\x00")
     except unicorn.unicorn_py3.unicorn.UcError:
@@ -631,7 +661,7 @@ def stpcpy(ql: Qiling, hook_data):
 def mempcpy(ql: Qiling, hook_data):
     # memcpy that returns dst+n (a pointer past the last written byte)
     params = ql.os.resolve_fcall_params({"dest": POINTER, "src": POINTER, "size": POINTER})
-    if not asan.is_access_valid(ql, hook_data.emu.HEAP, params["dest"], params["size"], hook_data.func_name, is_write=True):
+    if not hook_data.emu.asan.is_access_valid(hook_data.emu.HEAP, params["dest"], params["size"], hook_data.func_name, is_write=True):
         return
     hook_data.emu.update_shm(params["src"])
     try:
@@ -910,40 +940,122 @@ def TEE_GetCallerInfo(ql: Qiling, hook_data):
     ql.arch.regs.arch_pc = ql.arch.regs.lr
 
 def __errno_location(ql: Qiling, hook_data):
-    ql.os.fcall.cc.setReturnValue(TEE_SUCCESS)
+    # The address of the run's errno word. Returning 0 here made every
+    # `errno = 0` a write to NULL and every errno check read address 0.
+    ql.os.fcall.cc.setReturnValue(errno_cell(ql))
     ql.arch.regs.arch_pc = ql.arch.regs.lr
-    
-def strtol(ql: Qiling, hook_data):
+
+
+def errno_cell(ql: Qiling) -> int:
+    """The run's errno word, mapped on first use."""
+    cell = getattr(ql, "_taemu_errno", None)
+    if cell is None:
+        cell = ql.mem.map_anywhere(0x1000, minaddr=0x70000, info="[errno]")
+        ql.mem.write(cell, b"\x00" * 8)
+        ql._taemu_errno = cell
+    return cell
+
+
+ERANGE = 34
+
+
+def _strto(ql: Qiling, hook_data, bits: int, signed: bool):
+    """C strtol/strtoul/strtoll/strtoull: skip white space, take a sign and,
+    for base 0 or 16, a 0x prefix; read the longest run of digits; clamp an
+    out-of-range value and set errno to ERANGE; store where parsing stopped
+    in *endptr (the start of the string when there were no digits)."""
     p = ql.os.resolve_fcall_params({"str": POINTER, "endptr": POINTER, "base": INT})
-    strp = p["str"]
-    while ql.mem.read(strp,1) == b" ": 
-        strp += 1
-    base = p["base"]
-    nr = ""
-    if base == 10:
-        while True:
-            c = ql.mem.read(strp,1)
-            if c in [b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9"]:
-                nr = nr + c.decode() 
-                strp += 1
-            else:
-                break
-    elif base == 16:
-        while True:
-            c = ql.mem.read(strp,1)
-            if c in [b"A", b"B", b"C", b"D", b"E", b"F", b"a", b"b", b"c", b"d", b"e", b"f", b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9"]:
-                nr = nr + c.decode() 
-                strp += 1
-            else:
-                break
-    a = int(nr, p["base"])
-    ql.os.fcall.cc.setReturnValue(a)
+    start = p["str"]
+    base = p["base"] & 0xFFFFFFFF
+    if base >= 0x80000000:
+        base -= 0x100000000
+    try:
+        cur = start
+        while bytes(ql.mem.read(cur, 1)) in (b" ", b"\t", b"\n", b"\v", b"\f", b"\r"):
+            cur += 1
+        neg = False
+        c = bytes(ql.mem.read(cur, 1))
+        if c in (b"+", b"-"):
+            neg = c == b"-"
+            cur += 1
+        # One byte at a time, each read only once the one before it allows:
+        # a string whose NUL is the last mapped byte must not fault here.
+        def at(addr):
+            return bytes(ql.mem.read(addr, 1)).lower()
+        if base in (0, 16) and at(cur) == b"0" and at(cur + 1) == b"x" \
+                and at(cur + 2) in [bytes([d]) for d in b"0123456789abcdef"]:
+            cur += 2
+            base = 16
+        elif base == 0:
+            base = 8 if at(cur) == b"0" else 10
+        value, digits = 0, 0
+        if 2 <= base <= 36:
+            while True:
+                ch = bytes(ql.mem.read(cur, 1)).lower()
+                if b"0" <= ch <= b"9":
+                    d = ch[0] - 0x30
+                elif b"a" <= ch <= b"z":
+                    d = ch[0] - 0x61 + 10
+                else:
+                    break
+                if d >= base:
+                    break
+                value = value * base + d
+                digits += 1
+                cur += 1
+        if p["endptr"]:
+            ql.mem.write_ptr(p["endptr"], cur if digits else start)
+    except unicorn.unicorn_py3.unicorn.UcError:
+        crash(ql, hook_data.func_name)
+        return
+    mask = (1 << bits) - 1
+    if signed:
+        hi, lo = (1 << (bits - 1)) - 1, -(1 << (bits - 1))
+        result = -value if neg else value
+        if result > hi or result < lo:
+            result = hi if result > hi else lo
+            ql.mem.write(errno_cell(ql), ERANGE.to_bytes(4, "little"))
+    else:
+        if value > mask:
+            result = mask
+            ql.mem.write(errno_cell(ql), ERANGE.to_bytes(4, "little"))
+        else:
+            result = -value if neg else value
+    result &= mask
+    if bits > ql.arch.bits:
+        # A 64-bit result on Arm is returned in r0 (low) and r1 (high).
+        ql.arch.regs.write("r0", result & 0xFFFFFFFF)
+        ql.arch.regs.write("r1", result >> 32)
+    else:
+        ql.os.fcall.cc.setReturnValue(result)
     ql.arch.regs.arch_pc = ql.arch.regs.lr
-    
+
+
+def strtol(ql: Qiling, hook_data):
+    _strto(ql, hook_data, ql.arch.bits, True)
+
+
+def strtoul(ql: Qiling, hook_data):
+    _strto(ql, hook_data, ql.arch.bits, False)
+
+
+def strtoll(ql: Qiling, hook_data):
+    _strto(ql, hook_data, 64, True)
+
+
+def strtoull(ql: Qiling, hook_data):
+    _strto(ql, hook_data, 64, False)
+
+
 def __assert_fail(ql: Qiling, hook_data):
-    p = ql.os.resolve_fcall_params({"lvl": INT, "file": STRING, "line": INT, "func": STRING})
-    ql.log.info(f'__assert_fail {p["file"]}:{p["line"]}->{p["func"]}') 
-    ql.emu.stop()
+    # __assert_fail(assertion, file, line, function) does not return: the TA
+    # aborts. `ql.emu.stop()` raised AttributeError, which read as an
+    # emulator failure rather than the TA's own abort.
+    p = ql.os.resolve_fcall_params({"assertion": STRING, "file": STRING, "line": INT, "func": STRING})
+    ql.log.critical(
+        f'__assert_fail({p["assertion"]!r}) at {p["file"]}:{p["line"]} in {p["func"]} -> abort'
+    )
+    ql.emu_stop()
 
 
 def strchr(ql: Qiling, hook_data):

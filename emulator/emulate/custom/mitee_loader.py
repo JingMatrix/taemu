@@ -45,20 +45,51 @@ def mitee_read_relocs(ta_path:Path):
 
 
 def mitee_relr_relocs(ta_path):
-    raw = subprocess.check_output(
-        f"readelf -r --use-dynamic --wide {ta_path}", shell=True
-    ).decode()
-    plt_off = raw.find("'PLT' relocation section")
-    relr_off = raw.find("'RELR' relocation section")
-    relr = raw[relr_off:plt_off]
-    relr_lines = relr.split("\n")
-    relr_lines = relr_lines[2:]
-    out = []
-    for l in relr_lines:
-        mtch = re.match(r"([0-9a-z]+)", l)
-        if not mtch:
-            continue
-        out.append(int(mtch.group(1), 16))
+    """Every offset the image's DT_RELR table relocates, decoded as the gABI
+    states it: an even entry is an address, an odd one a bitmap of the 63
+    words after the last address (bit i+1 set relocates word i).
+
+    The table is read from the image rather than from readelf's text: the
+    text parse this replaces took only the first column of each line, so it
+    dropped every word a bitmap entry relocates and left those pointers
+    unrelocated. The MiTEE applications this loads then faulted in
+    TA_CreateEntryPoint dereferencing an image-relative pointer.
+    """
+    import struct
+    from elftools.elf.elffile import ELFFile
+
+    with open(ta_path, "rb") as f:
+        elf = ELFFile(f)
+        dyn = next((s for s in elf.iter_segments() if s["p_type"] == "PT_DYNAMIC"), None)
+        if dyn is None:
+            return []
+        tags = {}
+        for t in dyn.iter_tags():
+            tags[t.entry.d_tag] = t.entry.d_val
+        addr = tags.get("DT_RELR") or tags.get(36)
+        size = tags.get("DT_RELRSZ") or tags.get(35)
+        if not addr or not size:
+            return []
+        off = None
+        for seg in elf.iter_segments():
+            if seg["p_type"] == "PT_LOAD" and seg["p_vaddr"] <= addr < seg["p_vaddr"] + seg["p_filesz"]:
+                off = seg["p_offset"] + addr - seg["p_vaddr"]
+        if off is None:
+            raise ValueError(f"DT_RELR {addr:#x} lies in no loaded segment of {ta_path}")
+        f.seek(off)
+        raw = f.read(size)
+    out, where = [], None
+    for (w,) in struct.iter_unpack("<Q", raw):
+        if w & 1 == 0:
+            out.append(w)
+            where = w + 8
+        else:
+            if where is None:
+                raise ValueError("RELR bitmap before any address")
+            for i in range(63):
+                if (w >> (i + 1)) & 1:
+                    out.append(where + 8 * i)
+            where += 8 * 63
     return out
 
 def mitee_rela_relocs(ta_path:Path):

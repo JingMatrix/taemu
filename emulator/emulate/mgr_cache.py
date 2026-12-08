@@ -14,6 +14,28 @@ if TYPE_CHECKING:
 CACHE_PATH = Path(".snapshots")
 CACHE_PATH.mkdir(parents=True, exist_ok=True)
 
+
+def _emulator_digest() -> str:
+    """A digest of the emulator's own sources.
+
+    A snapshot holds the state the emulator's models and loader produced --
+    the GOT slots pointing at the stubs the binding laid out, the heap the
+    models allocated -- so it is valid only for the emulator that made it. A
+    snapshot keyed on the TA alone survived a change to the binding and was
+    restored with its import slots pointing at other models' stubs.
+    """
+    h = hashlib.md5()
+    root = Path(__file__).parent
+    for path in sorted(root.rglob("*.py")):
+        if "tests" in path.relative_to(root).parts:
+            continue  # the tests do not shape the state a snapshot holds
+        h.update(path.relative_to(root).as_posix().encode())
+        h.update(path.read_bytes())
+    return h.hexdigest()[:12]
+
+
+EMULATOR_DIGEST = _emulator_digest()
+
 """
 Changes:
 before v1: we save only ql state.
@@ -44,7 +66,7 @@ class TAEMU_State:
     
     def get_unique_filename(self, fn_name:str, args, kwargs):
         t = self.taemu
-        return Path(f"{t.ta_name}_"+hashlib.md5(t.ta_path.read_bytes()).hexdigest()) / f"{fn_name}_arg:{hashlib.md5((str(args) + str(kwargs)).encode()).hexdigest()}.{self.VERSION}.bin"
+        return Path(f"{t.ta_name}_"+hashlib.md5(t.ta_path.read_bytes()).hexdigest()) / f"{fn_name}_arg:{hashlib.md5((str(args) + str(kwargs)).encode()).hexdigest()}.{self.VERSION}.emu-{EMULATOR_DIGEST}.bin"
 
 def ql_cached_call(func):
     """Caches the ql state after the call to a function in TA, so we don't have to re-run it.

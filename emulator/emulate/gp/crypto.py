@@ -4,6 +4,7 @@ from qiling.os.const import UINT, POINTER
 from .utils.err import *
 from .utils.object import *
 from ..common import crash, crash_notimpl
+from .utils.printf import read_checked
 import unicorn
 
 OPERATION_ID = 0
@@ -120,7 +121,7 @@ def TEE_DigestUpdate(ql: Qiling, hook_data):
 
         op = id2opration[param_operation]
         hook_data.emu.update_shm(param_chunk, param_chunkSize)
-        data = ql.mem.read(param_chunk, param_chunkSize)
+        data = read_checked(ql, param_chunk, param_chunkSize, hook_data.func_name)
         if type(op) == Digest_Operation:
             op.digest_update(data)
         elif type(op) == MD5_Operation:
@@ -163,7 +164,7 @@ def TEE_DigestDoFinal(ql: Qiling, hook_data):
 
         op = id2opration[param_operation]
         hook_data.emu.update_shm(param_chunk, param_chunkLen)
-        data = ql.mem.read(param_chunk, param_chunkLen)
+        data = read_checked(ql, param_chunk, param_chunkLen, hook_data.func_name)
         if type(op) == Digest_Operation:
             hash = op.finalize(data, param_hashLen, ql)
         elif type(op) == MD5_Operation:
@@ -357,7 +358,7 @@ def TEE_AsymmetricDecrypt(ql: Qiling, hook_data):
 
     hook_data.emu.update_shm(param_srcData, param_srcLen)
     try:
-        ct = ql.mem.read(param_srcData, param_srcLen)
+        ct = read_checked(ql, param_srcData, param_srcLen, hook_data.func_name)
         pt = op.decrypt(ct, ql)
         if len(pt) == 0:
             ql.log.info("\tdecrypt error")
@@ -395,8 +396,18 @@ def TEE_CipherInit(ql: Qiling, hook_data):
     hook_data.emu.update_shm(param_iv, param_ivLen)
     try:
         if type(op) == AES_ECB_NOPAD_Operation or type(op) == AES_CBC_NOPAD_Operation:
+            if not op.key or len(op.key) not in (16, 24, 32):
+                # GP: TEE_CipherInit on an operation whose key is not set
+                # panics the TA. The AES library would raise in Python here
+                # instead, which reads as an emulator failure.
+                ql.log.critical(
+                    f"TEE_CipherInit: operation {hex(param_operation)} holds a "
+                    f"{len(op.key or b'')}-byte key -> TEE_Panic, aborting"
+                )
+                ql.emu_stop()
+                return
             if op.initialized and not op.active:
-                op.activate(bytes(ql.mem.read(param_iv, param_ivLen)))
+                op.activate(bytes(read_checked(ql, param_iv, param_ivLen, hook_data.func_name)))
             else:
                 ql.log.error(
                     f"TEE_CipherInit: {type(op)} not initialized or already activated"
@@ -407,7 +418,7 @@ def TEE_CipherInit(ql: Qiling, hook_data):
 
         elif type(op) == TEEGRIS_LOG_ENC_Operation:
             if op.initialized and not op.active:
-                op.activate(bytes(ql.mem.read(param_iv, param_ivLen)))
+                op.activate(bytes(read_checked(ql, param_iv, param_ivLen, hook_data.func_name)))
             else:
                 ql.log.error(
                     f"TEE_CipherInit: {type(op)} not initialized or already activated"
@@ -460,7 +471,7 @@ def TEE_CipherDoFinal(ql: Qiling, hook_data):
     try:
         if type(op) == AES_ECB_NOPAD_Operation or type(op) == AES_CBC_NOPAD_Operation:
             if op.active:
-                srcContent = bytes(ql.mem.read(param_src, param_srcLen))
+                srcContent = bytes(read_checked(ql, param_src, param_srcLen, hook_data.func_name))
                 if op.mode == TEE_MODE_DECRYPT:
                     ql.log.info(f"\tct ({param_srcLen:#0x}): {srcContent}")
                 elif op.mode == TEE_MODE_ENCRYPT:
@@ -478,7 +489,7 @@ def TEE_CipherDoFinal(ql: Qiling, hook_data):
 
         elif type(op) == TEEGRIS_LOG_ENC_Operation:
             if op.active:
-                srcContent = bytes(ql.mem.read(param_src, param_srcLen))
+                srcContent = bytes(read_checked(ql, param_src, param_srcLen, hook_data.func_name))
                 op.finalize(srcContent)
                 dstContent = op.finalize(srcContent)
                 ql.mem.write(param_dst, dstContent)
@@ -615,7 +626,7 @@ def TEE_MACUpdate(ql:Qiling, hook_data):
                 ql.log.error(f"TEE_MACUpdate: {type(op)} not activated (TEE_MACInit not called)")
                 ql.emu_stop()
                 return
-            op.update(ql.mem.read(param_chunk, param_chunkSize))
+            op.update(read_checked(ql, param_chunk, param_chunkSize, hook_data.func_name))
         else:
             ql.log.error(f"TEE_MACUpdate: unknown op type {type(op)}")
             if hook_data.emu.crash_on_not_implemented:

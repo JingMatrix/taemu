@@ -56,28 +56,25 @@ class Object:
         self.attrs = {}
 
     def parse_params(self, params, paramCount, ql: Qiling):
+        # struct TEE_Attribute { uint32_t attributeID;
+        #   union { struct { void *buffer; size_t length; } ref;
+        #           struct { uint32_t a, b; } value; } content; };
+        # The union is pointer-aligned: it sits at +pointersize and the
+        # struct is 3 * pointersize long (24 bytes on AArch64, 12 on Arm).
+        ps = ql.arch.pointersize
         res = []
-        current_param = params
-        for _ in range(paramCount):
-            attributeID = ql.mem.read_ptr(current_param, 4)
-            current_param += 4
+        for i in range(paramCount):
+            at = params + 3 * ps * i
+            attributeID = ql.mem.read_ptr(at, 4)
             if (attributeID >> 29) & 0x1 == 0:  # ref
-                buffer = ql.mem.read_ptr(current_param)
-                current_param += ql.arch.pointersize
-                length = ql.mem.read_ptr(current_param)
-                current_param += ql.arch.pointersize
+                buffer = ql.mem.read_ptr(at + ps)
+                length = ql.mem.read_ptr(at + 2 * ps)
                 attr = TEE_Ref_Attribute(attributeID, buffer, length, ql)
             else:  # value
-                a = ql.mem.read_ptr(current_param, 4)
-                current_param += 4
-                b = ql.mem.read_ptr(current_param, 4)
-                current_param += 4
-                if ql.arch.pointersize == 8:
-                    # not sure about this
-                    current_param += 8
-                attr = TEE_Value_Attribute(attributeID, a, b)
+                a = ql.mem.read_ptr(at + ps, 4)
+                b = ql.mem.read_ptr(at + ps + 4, 4)
+                attr = TEE_Value_Attribute(attributeID, a, b, ql)
             res.append(attr)
-            current_param += 4  # alignment
         return res
 
 

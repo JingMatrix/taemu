@@ -226,7 +226,11 @@ class FUNCS(Enum):
 class Session:
     session_id_mem: int
     session_id: int
+    # The void** slot TA_OpenSessionEntryPoint receives (TAEmu's mapping).
     sessionContext: int
+    # What the TA stored through that slot: GP hands this value, not the
+    # slot, to TA_InvokeCommandEntryPoint and TA_CloseSessionEntryPoint.
+    context: int = 0
 
 
 def get_ta_uuid(ta_name):
@@ -287,6 +291,9 @@ class TAEMU:
         use_cache: bool = False,
     ):
         self.ql = ql
+        # Models that only hold ql (the printf helpers) reach the run's heap
+        # and asan through this.
+        ql._taemu = self
         self.log = EmuLog(ql)
         self.tee = tee
         self.ta_path = Path(ta_path)
@@ -650,6 +657,7 @@ class TAEMU:
 
         ret = self.ql.os.fcall.cc.getReturnValue()
         open_session_fn.ret = ret
+        new_session.context = self.ql.mem.read_ptr(sessionContext)
         if ret != TEE_SUCCESS:
             self.ql.log.warning(
                 f"[////TA_OpenSessionEntryPoint////] return != TEE_SUCCESS {hex(ret)}"
@@ -704,7 +712,12 @@ class TAEMU:
                 params_mem_read += 4
                 param.b = int.from_bytes(self.ql.mem.read(params_mem_read, 4), "little")
                 params_mem_read += 4
-                if self.ql.arch.pointersize == 4:
+                # A TEE_Param slot is as wide as its memref member: 16 bytes in
+                # a 64-bit TA, where a value pair fills only the first 8. This
+                # must match the stride setup_params wrote the slots with
+                # (`if not is_32bit: params_mem_write += 8`), or every memref
+                # after a value is read back from the value's padding.
+                if self.ql.arch.pointersize == 8:
                     params_mem_read += 8
             elif isinstance(param, MemRefParam):
                 rz = getattr(param, "_rz", None)
@@ -757,7 +770,7 @@ class TAEMU:
 
         # self.ql._debugger = self._debugger
 
-        self.ql.os.fcall.cc.setRawParam(0, session.sessionContext)
+        self.ql.os.fcall.cc.setRawParam(0, session.context)
         self.ql.run(begin=close_session_fn.start)
 
         self.ql.mem.unmap(session.session_id_mem, 0x1000)
@@ -1192,7 +1205,7 @@ class TAEMU:
                     always_validate=True,
                 )
 
-        self.ql.os.fcall.cc.setRawParam(0, session.session_id_mem)
+        self.ql.os.fcall.cc.setRawParam(0, session.context)
 
         if fuzz_replay:
             self.ql._debugger = self._debugger

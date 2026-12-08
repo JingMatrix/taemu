@@ -26,9 +26,14 @@ def place_input_callback(ql: Qiling, input: bytes, _: int):
         0xB914,
         0xBA17,
     ]
+    input2 = input[1:]
+    # The request carries len(body) - 8 as its length word: an input whose
+    # body is shorter than 8 bytes has no such length, so it is rejected
+    # rather than raising out of p32 with a negative value.
+    if len(input) < 1 or len(input2) < 8:
+        return False
     data = b""
     data += p32(cmds[input[0] % len(cmds)])
-    input2 = input[1:]
     data += p32(len(input2) - 8)
     data += input2
     # input = p64(input[0] + (len(input)-8-1)<<0x20) + input[1:]

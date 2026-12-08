@@ -1,4 +1,17 @@
-from qiling.os.const import STRING, INT
+from qiling.os.const import STRING, INT, POINTER
+from unicorn import UcError
+from unicorn.unicorn_const import UC_ERR_READ_PROT
+
+
+class FormatOverread(UcError):
+    """A model's read of guest memory that reaches a redzone.
+
+    A UcError, so the models' existing `except UcError` reports it through
+    crash() like any other memory corruption a model detects.
+    """
+
+    def __init__(self):
+        super().__init__(UC_ERR_READ_PROT)
 
 
 def read_c_str(ql, addr):
@@ -11,6 +24,35 @@ def read_c_str(ql, addr):
             read += b
             addr += 1
     return read
+
+
+def _checked_c_str(ql, addr, func_name):
+    """Read a %s argument, holding the read to the redzones the heap keeps.
+
+    ql.mem reads do not trip the redzone hooks, so a string that runs past its
+    buffer would otherwise be printed silently.
+    """
+    s = read_c_str(ql, addr)
+    emu = getattr(ql, "_taemu", None)
+    if emu is not None and not emu.asan.is_access_valid(
+        emu.HEAP, addr, len(s) + 1, func_name
+    ):
+        raise FormatOverread()
+    return s
+
+
+def read_checked(ql, addr, size, func_name):
+    """ql.mem.read, held to the redzones the heap and the params keep.
+
+    ql.mem reads do not trip the redzone hooks, so a model that reads past a
+    buffer with them reads the neighbouring bytes silently.
+    """
+    emu = getattr(ql, "_taemu", None)
+    if size and emu is not None and not emu.asan.is_access_valid(
+        emu.HEAP, addr, size, func_name
+    ):
+        raise FormatOverread()
+    return ql.mem.read(addr, size)
 
 
 def fixup_format(format_param):
@@ -55,9 +97,9 @@ def parse_fmt_str(ql, format_param, final_params, func_name, arg=None):
             if fm == "s":
                 if not ql.mem.is_mapped(ql.mem.read_ptr(arg_ptr), 1):
                     arg_ptr += ql.arch.pointersize
-                params[f"{i}"] = read_c_str(ql, ql.mem.read_ptr(arg_ptr)).decode(
-                    "utf-8", errors="replace"
-                )
+                params[f"{i}"] = _checked_c_str(
+                    ql, ql.mem.read_ptr(arg_ptr), func_name
+                ).decode("utf-8", errors="replace")
             else:
                 params[f"{i}"] = ql.mem.read_ptr(arg_ptr)
             arg_ptr += ql.arch.pointersize
@@ -65,7 +107,7 @@ def parse_fmt_str(ql, format_param, final_params, func_name, arg=None):
     else:
         for i, fm in enumerate(format_dict):
             if fm == "s":
-                final_params[f"{i}"] = STRING
+                final_params[f"{i}"] = POINTER
             else:
                 final_params[f"{i}"] = INT
         params = ql.os.resolve_fcall_params(final_params)
@@ -76,6 +118,15 @@ def parse_fmt_str(ql, format_param, final_params, func_name, arg=None):
         # (e.g. qsee_log, the capital-P TEE_LogPrintf) hit emu_stop and left the
         # named keys in, so the caller's range(len(params)) KeyError'd.
         params = {k: v for k, v in params.items() if k.isdigit()}
+        for i, fm in enumerate(format_dict):
+            key = f"{i}"
+            if fm == "s" and key in params:
+                ptr = params[key]
+                params[key] = (
+                    _checked_c_str(ql, ptr, func_name).decode("utf-8", errors="replace")
+                    if ptr
+                    else "(null)"
+                )
         # resolve_fcall_params can surface fewer positional args than the format
         # has conversions (more %-specifiers than the calling convention exposed,
         # or garbage args under fuzzing). Backfill each with a type-appropriate

@@ -205,7 +205,7 @@ def qsee_is_ns_range(ql: Qiling, hook_data:'HookData'):
     addr = args['addr']
     size = args['size']
     _log_args(ql, "qsee_is_ns_range", args)
-    # is_mapped = False
+    is_mapped = False
     for start, end, perms, info, _ in ql.mem.get_mapinfo():
         # Sanity check, that we are in the params
         if start <= addr < addr + size < end:
@@ -238,9 +238,13 @@ def time_getutcsec(ql: Qiling, hook_data:'HookData'):
 def qsee_get_uptime(ql: Qiling, hook_data:'HookData'):
     # Should return ms time
     ql.log.info("qsee_get_uptime, back to %#x", ql.arch.regs.lr)
-    
-    # TODO: Check if we need to be more precise
-    t = datetime.timedelta(seconds=1)
+
+    # A clock that never moves hangs every TA that waits on it, as spu_service
+    # does with `t0 = qsee_get_uptime() + 1; while (qsee_get_uptime() < t0);`.
+    # Advance by 10 ms a read, from 1 s, so a run stays deterministic.
+    reads = getattr(ql, "_qsee_uptime_reads", 0)
+    ql._qsee_uptime_reads = reads + 1
+    t = datetime.timedelta(seconds=1) + datetime.timedelta(milliseconds=10 * reads)
     ql.os.fcall.cc.setReturnValue(int(t.total_seconds() * 1000))
     ql.arch.regs.arch_pc = ql.arch.regs.lr
 
@@ -272,7 +276,15 @@ def qsee_open(ql: Qiling, hook_data:'HookData'):
     dest = args['dest']
     ql.log.info("qsee_open(%s, %#x)", objdid, dest)
 
-    qsee_state = get_active_qsee_session_state(hook_data.emu)
+    qsee_state = getattr(hook_data.emu, "_qsee_setup_state", None) if hook_data else None
+    if qsee_state is None:
+        # A GlobalPlatform harness has no non-GP session state; hand out the
+        # generic Mink object instead of raising in the model.
+        _mink_init(ql)
+        pair = _mink_new_object(ql)
+        ql.mem.write(dest, bytes(ql.mem.read(pair, 16)))
+        _ret(ql, 0)
+        return
     obj = qsee_state.open_object(ql, hook_data.emu, objdid)
     ql.log.debug("object opened: %#x", obj.addr)
     ql.mem.write(dest, pwn.p64(obj.addr))
@@ -548,13 +560,18 @@ def qsee_cipher_encrypt(ql: Qiling, hook_data: "HookData"):
         "data": POINTER,
         "data_len": INT,
         "out": POINTER,
+        "out_len": POINTER,
     })
     ctx = args["ctx"]
     data = args["data"]
-    data_len = args["data_len"]
+    data_len = args["data_len"] & 0xFFFFFFFF
     out = args["out"]
     ql.log.debug("qsee_cipher_encrypt(ctx=%#x, data=%#x, data_len=%#x, out=%#x)", ctx, data, data_len, out)
-    ql.mem.write(out, ql.mem.read(data, data_len))
+    # ql.mem.write takes bytes, not the bytearray ql.mem.read returns. The
+    # fifth argument is where the output length goes (uint32 *ct_len).
+    ql.mem.write(out, bytes(ql.mem.read(data, data_len)))
+    if args["out_len"]:
+        ql.mem.write(args["out_len"], data_len.to_bytes(4, "little"))
     _ret(ql, 0)
 
 @nonfaithful
@@ -564,13 +581,18 @@ def qsee_cipher_decrypt(ql: Qiling, hook_data: "HookData"):
         "data": POINTER,
         "data_len": INT,
         "out": POINTER,
+        "out_len": POINTER,
     })
     ctx = args["ctx"]
     data = args["data"]
-    data_len = args["data_len"]
+    data_len = args["data_len"] & 0xFFFFFFFF
     out = args["out"]
     ql.log.debug("qsee_cipher_decrypt(ctx=%#x, data=%#x, data_len=%#x, out=%#x)", ctx, data, data_len, out)
-    ql.mem.write(out, ql.mem.read(data, data_len))
+    # ql.mem.write takes bytes, not the bytearray ql.mem.read returns. The
+    # fifth argument is where the output length goes (uint32 *ct_len).
+    ql.mem.write(out, bytes(ql.mem.read(data, data_len)))
+    if args["out_len"]:
+        ql.mem.write(args["out_len"], data_len.to_bytes(4, "little"))
     _ret(ql, 0)
 
 @nonfaithful
@@ -1153,15 +1175,39 @@ def u_get_parsed_cert(ql: Qiling, hook_data):
 # Backward-compat: we only write *out when x1 is a mapped+writable guest ptr.
 # ===========================================================================
 
-def _mink_object_dispatch(ql: Qiling, hook_data):
-    """method(this=x0, op=w1, args=x2, args_len=w3) -> 0; zero-fill reply."""
+_MINK_OP_RELEASE = 0xFFFF
+_MINK_OP_RETAIN = 0xFFFE
+
+
+def _mink_object_dispatch(ql: Qiling, hook_data=None):
+    """invoke(ctx=x0, op=w1, ObjectArg *args=x2, ObjectCounts counts=w3) -> 0.
+
+    The counts word packs the buffers in, buffers out, objects in and objects
+    out as four nibbles, and the array holds them in that order, sixteen bytes
+    each. A buffer is {ptr, u64 size}; an object is {invoke, ctx}. Every
+    buffer out is zero-filled across the size the caller gave, so a reply
+    defaults to zero, and every object out is the null object.
+    """
     try:
-        x2 = ql.arch.regs.x2
-        w3 = ql.arch.regs.x3 & 0xFFFFFFFF
-        if x2 and 0 < w3 <= 0x1000:
-            ql.mem.write(x2, b"\x00" * w3)
-    except Exception:
-        pass
+        op = ql.arch.regs.x1 & 0xFFFF
+        args = ql.arch.regs.x2
+        counts = ql.arch.regs.x3 & 0xFFFFFFFF
+        if op not in (_MINK_OP_RELEASE, _MINK_OP_RETAIN) and args:
+            n_bi = counts & 0xF
+            n_bo = (counts >> 4) & 0xF
+            n_oi = (counts >> 8) & 0xF
+            n_oo = (counts >> 12) & 0xF
+            for i in range(n_bo):
+                slot = args + 16 * (n_bi + i)
+                ptr = int.from_bytes(ql.mem.read(slot, 8), "little")
+                size = int.from_bytes(ql.mem.read(slot + 8, 8), "little")
+                if ptr and 0 < size <= 0x10000:
+                    ql.mem.write(ptr, b"\x00" * size)
+            for i in range(n_oo):
+                slot = args + 16 * (n_bi + n_bo + n_oi + i)
+                ql.mem.write(slot, b"\x00" * 16)
+    except Exception as e:
+        ql.log.warning("mink dispatch: %s", e)
     ql.os.fcall.cc.setReturnValue(0)
     ql.arch.regs.arch_pc = ql.arch.regs.lr
 
@@ -1209,7 +1255,13 @@ def _writable_ptr(ql: Qiling, addr):
 
 
 def qsee_open_singleton(ql: Qiling, hook_data):
-    qsee_open(ql, hook_data)
+    """Object qsee_open_singleton(uint32 uid): the object comes back in x0/x1."""
+    _mink_init(ql)
+    pair = _mink_new_object(ql)
+    raw = ql.mem.read(pair, 16)
+    ql.arch.regs.x0 = int.from_bytes(raw[:8], "little")
+    ql.arch.regs.x1 = int.from_bytes(raw[8:], "little")
+    ql.arch.regs.arch_pc = ql.arch.regs.lr
 
 
 def qsee_spcom_register_client(ql: Qiling, hook_data):

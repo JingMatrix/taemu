@@ -206,8 +206,9 @@ def TEE_InitRefAttribute(ql: Qiling, hook_data):
 
     try:
         ql.mem.write(para_attr, p32(para_attributeID))
-        ql.mem.write_ptr(para_attr + 4, para_buffer)
-        ql.mem.write_ptr(para_attr + ql.arch.pointersize, para_length)
+        # content.ref sits at +pointersize (see Object.parse_params).
+        ql.mem.write_ptr(para_attr + ql.arch.pointersize, para_buffer)
+        ql.mem.write_ptr(para_attr + 2 * ql.arch.pointersize, para_length)
     except unicorn.unicorn_py3.unicorn.UcError:
         crash(ql, func_name)
         return
@@ -235,8 +236,8 @@ def TEE_InitValueAttribute(ql: Qiling, hook_data):
 
     try:
         ql.mem.write(para_attr, p32(para_attributeID))
-        ql.mem.write(para_attr + 4, para_a.to_bytes(4, "little"))
-        ql.mem.write(para_attr + 8, para_b.to_bytes(4, "little"))
+        ql.mem.write(para_attr + ql.arch.pointersize, para_a.to_bytes(4, "little"))
+        ql.mem.write(para_attr + ql.arch.pointersize + 4, para_b.to_bytes(4, "little"))
     except unicorn.unicorn_py3.unicorn.UcError:
         crash(ql, func_name)
         return

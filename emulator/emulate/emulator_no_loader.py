@@ -197,6 +197,20 @@ def hook_ta_dl(
             off = qsee_reloc.offset
             sym_val = qsee_reloc.symbol_value
             impl = get_api_impl(funcname, implmented_apis=emu.implemented_apis)
+            if qsee_reloc.r_type != "R_AARCH64_JUMP_SLOT":
+                # A GLOB_DAT/ABS64 pointer: bind it to a model when one
+                # exists, or to the image's own definition; a symbol neither
+                # names is the platform's data (app_heap_base and the like)
+                # and is left as the loader made it.
+                if impl is not gp_api.default_func:
+                    intercept_addr = ql_resolve_mem + counter
+                    counter += ql.arch.pointersize
+                    ql.mem.write(ta_base + off, intercept_addr.to_bytes(ql.arch.pointersize, "little"))
+                    ql.log.info("[qsee] hooking pointer %s (%s %#x) -> py impl", funcname, qsee_reloc.r_type, off)
+                    ql.hook_address(impl, intercept_addr, user_data=HookData(emu, funcname))
+                elif sym_val != 0 and qsee_reloc.defined:
+                    ql.mem.write(ta_base + off, (ta_base + sym_val + qsee_reloc.addend).to_bytes(ql.arch.pointersize, "little"))
+                continue
             if impl is not gp_api.default_func:
                 intercept_addr = ql_resolve_mem + counter
                 counter += ql.arch.pointersize
@@ -208,7 +222,7 @@ def hook_ta_dl(
                     "[qsee] hooking import %s (got %#x) -> py impl", funcname, off
                 )
                 ql.hook_address(impl, intercept_addr, user_data=HookData(emu, funcname))
-            elif sym_val != 0:
+            elif sym_val != 0 and qsee_reloc.defined:
                 # statically-linked internal symbol: point the GOT at the real code
                 ql.mem.write(
                     ta_base + off,
