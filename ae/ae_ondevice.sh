@@ -139,17 +139,32 @@ run_poc() {
         fi
     fi
 
-    local out="" klog="" crashed=0 reached=0 nota=0 df=0 dfline="" i=0
+    local out="" klog="" crashed=0 reached=0 nota=0 hung=0 hangs=0 df=0 dfline="" i=0
     while :; do
         i=$((i + 1))
         [ "$RUNS" -gt 0 ] && [ "$i" -gt "$RUNS" ] && break
         [ $((i % 25)) = 0 ] && log "  $name: $i attempts, still racing"
         # Clear the kernel log first: the Kinibi TA writes its own trace there.
         adb -s "$serial" shell "su -c 'dmesg -c'" >/dev/null 2>&1
-        out=$(adb -s "$serial" shell "su -c 'cd /data/local/tmp && chmod 755 poc && timeout 30 ./poc $pocargs 2>&1'" 2>&1 | tr -d '\r')
+        out=$(adb -s "$serial" shell "su -c 'cd /data/local/tmp && chmod 755 poc && timeout 30 ./poc $pocargs 2>&1; echo \"[poc exit \$?]\"'" 2>&1 | tr -d '\r')
         klog=$(adb -s "$serial" shell "su -c 'dmesg'" 2>/dev/null | tr -d '\r' | sed 's/.*|//')
         printf '=== run %s\n%s\n--- kernel log\n%s\n' "$i" "$out" \
                "$(printf '%s' "$klog" | grep -E 'InvokeCommandEntryPoint|cmd : 0x|hmackey|check_key' || true)" >>"$logf"
+        # timeout(1) exits 124 when it had to kill the PoC, and stdout is a pipe
+        # here, so a PoC killed mid-run loses whatever it printf'd. One such run
+        # may be a TA the race stalled; three in a row is a TEE client that
+        # never answers, as on a moto g75 whose QTEE GP connector service is
+        # never started. A pattern match, not grep -q: under pipefail a grep
+        # that exits early fails the pipeline when printf takes SIGPIPE.
+        case "$out" in
+            *"[poc exit 124]"*)
+                case "$out" in
+                    *TEEC_Result*) hangs=0 ;;
+                    *) hangs=$((hangs + 1)) ;;
+                esac ;;
+            *) hangs=0 ;;
+        esac
+        [ "$hangs" -ge 3 ] && hung=1
         case "$out" in
             *"OpenSession failed"*)  nota=1 ;;
             *Segmentation*|*"signal 11"*|*Abort*|*"TEE panic"*|*"tzdev: "*) crashed=1 ;;
@@ -185,6 +200,8 @@ run_poc() {
         { [ "$crashed" = 1 ] || [ "$df" = 1 ]; } && break
         # A TA that is not installed will never be, so do not retry forever.
         [ "$nota" = 1 ] && break
+        # Nor will a TEE client that never returns.
+        [ "$hung" = 1 ] && break
     done
 
     local last; last=$(printf '%s' "$out" | grep -E "TEEC_Result|OpenSession failed" | tail -1)
@@ -192,6 +209,7 @@ run_poc() {
     elif [ "$df" = 1 ];      then echo "DOUBLE-FETCH|$dfline (attempt $i)"
     elif [ "$reached" = 1 ]; then echo "reached|$last"
     elif [ "$nota" = 1 ];    then echo "no TA|TEEC_OpenSession failed"
+    elif [ "$hung" = 1 ];    then echo "no answer|the TEE client did not return within 30 s three times in a row, see $(basename "$logf")"
     else                          echo "no result|see $(basename "$logf")"; fi
 }
 
@@ -265,14 +283,18 @@ main() {
             IFS='|' read -r s2 m t _ _ v _ <<<"$r"
             case " $seen " in *" $s2 "*) continue ;; esac
             seen="$seen $s2"
-            local verdict="no TA"
-            local x s3 v3
+            # Best outcome over the device's PoCs: yes, then not observed, then
+            # whatever kept the PoCs from the TA. "no TA" only when every PoC
+            # was refused its session, not as the fallback for anything else.
+            local verdict="" x s3 v3
             for x in "${rows[@]}"; do
                 IFS='|' read -r s3 _ _ _ _ v3 _ <<<"$x"
                 [ "$s3" = "$s2" ] || continue
                 case "$v3" in
                     DOUBLE-FETCH|CRASHED) verdict="yes"; break ;;
                     reached) verdict="not observed" ;;
+                    "no TA") [ -z "$verdict" ] && verdict="no TA" ;;
+                    *) case "$verdict" in ""|"no TA") verdict="$v3" ;; esac ;;
                 esac
             done
             printf "%-9s %-24s %s\n" "$(tee_label "$t")" "$m" "$verdict"

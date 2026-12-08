@@ -139,6 +139,9 @@ void send_req(TEEC_Context *context, TEEC_Session *session)
     }
 #endif
     
+    /* The TA returns -5 when both fetches agree and -24 (0xffffffe8) only if
+     * shm[0] changed between them (Listing 6), so the return value is the
+     * double-fetch signal - see ae/ae_ondevice.sh. */
     res = TEEC_InvokeCommand_impl(session, 4, &op, &err_origin);
     printf("TEEC_Result: %x origin: err_origin: %x\n", res, err_origin);
 }
